@@ -76,6 +76,38 @@
    "revision": "25319945f7fd83b8b903e12081777b7eef2ba993",
    "torch": "2.11.0+cu130",
    "transformers": "5.8.1"
+  },
+  "gemma-3-1b-it-f32-win8.json": {
+   "date": "2026-12-13",
+   "device": "cuda",
+   "dtype": "torch.float32",
+   "fixture": "fixture-gemma-3-1b-it-win8.json",
+   "fixture_blob": "08dcffc7c25198b694feb9f9290e7ce40ddefd1d",
+   "make_fixture_py_blob": "6fe6a8460b1a362c21aacfbca6ffff654e9f662c",
+   "model_dir": "gemma-3-1b-it",
+   "override": {
+    "sliding_window": 8
+   },
+   "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
+   "repo": "unsloth/gemma-3-1b-it",
+   "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
+   "torch": "2.11.0+cu130",
+   "transformers": "5.8.1"
+  },
+  "gemma-3-1b-it-f32.json": {
+   "date": "2026-12-13",
+   "device": "cuda",
+   "dtype": "torch.float32",
+   "fixture": "fixture-gemma-3-1b-it.json",
+   "fixture_blob": "2cfcf0c11edd0f4acf1615301dbb09ee22b782c7",
+   "make_fixture_py_blob": "6fe6a8460b1a362c21aacfbca6ffff654e9f662c",
+   "model_dir": "gemma-3-1b-it",
+   "override": {},
+   "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
+   "repo": "unsloth/gemma-3-1b-it",
+   "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
+   "torch": "2.11.0+cu130",
+   "transformers": "5.8.1"
   }
  },
  "hf_check": {
@@ -123,6 +155,18 @@
    "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
    "repo": "unsloth/gemma-2-2b",
    "revision": "25319945f7fd83b8b903e12081777b7eef2ba993",
+   "tokens": 64,
+   "torch": "2.11.0+cu130",
+   "transformers": "5.8.1"
+  },
+  "gemma-3-1b-it": {
+   "attn_implementation": "eager",
+   "date": "2026-12-13",
+   "dtype": "float32",
+   "max_abs_logit_diff": 0.000213623046875,
+   "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
+   "repo": "unsloth/gemma-3-1b-it",
+   "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
    "tokens": 64,
    "torch": "2.11.0+cu130",
    "transformers": "5.8.1"

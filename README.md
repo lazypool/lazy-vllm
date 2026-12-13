@@ -35,4 +35,5 @@ python ref/ref.py golden $M/<model> ref/golden/fixture-<model>.json ref/golden/<
 LV_MODELS=$M cargo test --release --features cuda
 ```
 
-Tests whose model directory is missing are skipped and print `SKIP`.
+Tests whose model directory or golden file is missing are skipped and print `SKIP`;
+set `LV_REQUIRE_GOLDEN=1` to make that a failure instead.

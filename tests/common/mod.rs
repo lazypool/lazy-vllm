@@ -19,6 +19,8 @@ pub fn models_dir() -> PathBuf {
 pub fn golden(model: &str, dtype: &str) -> Option<Golden> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("ref/golden/{model}-{dtype}.json"));
     if !models_dir().join(model).exists() || !p.exists() {
+        // On the GPU box a missing model/golden must fail, not pass silently as a skip.
+        assert!(std::env::var_os("LV_REQUIRE_GOLDEN").is_none(), "{model} or {} missing (LV_REQUIRE_GOLDEN is set)", p.display());
         eprintln!("SKIP: {model} or {} missing", p.display());
         return None;
     }
