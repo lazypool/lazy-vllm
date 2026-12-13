@@ -1,0 +1,12 @@
+/target
+/vendor
+/.cargo
+*.safetensors
+/ref/golden/*.bin
+__pycache__
+
+# local-only (private / not needed)
+/docs
+/sync.sh
+/rr.sh
+/tools

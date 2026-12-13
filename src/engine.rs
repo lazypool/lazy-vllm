@@ -1,0 +1,218 @@
+//! Engine: model registry (lazy load, LRU eviction under a byte budget) and
+//! the step loop (schedule -> build batch -> forward -> sample -> commit).
+use crate::batch::{BatchInput, SeqWork};
+use crate::kv::{BlockPool, KvCache};
+use crate::models::{self, ModelAdapter};
+use crate::sampler::SamplingParams;
+use crate::scheduler::{Finished, Request, SchedConfig, Scheduler};
+use anyhow::{Result, bail};
+use candle_core::{DType, Device};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub device: Device,
+    pub dtype: DType,
+    pub block_size: usize,
+    pub max_batch_tokens: usize,
+    pub max_seqs: usize,
+    /// Total bytes for weights + KV across all loaded models.
+    pub mem_budget: usize,
+    /// Upper bound on one model's KV pool.
+    pub max_kv_bytes: usize,
+    /// Smallest KV pool a model may be loaded with.
+    pub min_kv_blocks: usize,
+    /// Force an exact pool size (tests).
+    pub kv_blocks: Option<usize>,
+}
+
+impl EngineConfig {
+    pub fn new(device: Device, dtype: DType) -> Self {
+        Self {
+            device,
+            dtype,
+            block_size: 16,
+            max_batch_tokens: 512,
+            max_seqs: 64,
+            mem_budget: 20 << 30,
+            max_kv_bytes: 4 << 30,
+            min_kv_blocks: 64,
+            kv_blocks: None,
+        }
+    }
+}
+
+pub struct Loaded {
+    pub model: Box<dyn ModelAdapter>,
+    pub kv: KvCache,
+    pub pool: BlockPool,
+    pub bytes: usize,
+    pub last_used: u64,
+}
+
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub weight_bytes: usize,
+    pub sched: Scheduler,
+    pub loaded: Option<Loaded>,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct EngineStats {
+    pub steps: u64,
+    pub loads: u64,
+    pub evictions: u64,
+}
+
+pub struct Engine {
+    pub cfg: EngineConfig,
+    pub entries: Vec<Entry>,
+    next_id: u64,
+    clock: u64,
+    rr: usize,
+    /// A model that has work but could not be loaded; others stop admitting until it loads.
+    want_load: Option<usize>,
+    pub stats: EngineStats,
+}
+
+impl Engine {
+    pub fn new(cfg: EngineConfig) -> Self {
+        Self { cfg, entries: vec![], next_id: 0, clock: 0, rr: 0, want_load: None, stats: EngineStats::default() }
+    }
+
+    /// Register a model directory under `name`; weights load lazily on first use.
+    pub fn register(&mut self, name: &str, path: impl Into<PathBuf>) -> Result<()> {
+        let path = path.into();
+        let weight_bytes = crate::weights::estimate_bytes(&path, self.cfg.dtype)?;
+        if weight_bytes > self.cfg.mem_budget {
+            bail!("model {name} ({weight_bytes} B) exceeds the memory budget");
+        }
+        let sc = SchedConfig { block_size: self.cfg.block_size, max_batch_tokens: self.cfg.max_batch_tokens, max_seqs: self.cfg.max_seqs };
+        self.entries.push(Entry { name: name.into(), path, weight_bytes, sched: Scheduler::new(sc), loaded: None });
+        Ok(())
+    }
+
+    fn entry_idx(&self, name: &str) -> Result<usize> {
+        self.entries.iter().position(|e| e.name == name).ok_or_else(|| anyhow::anyhow!("unknown model {name}"))
+    }
+
+    pub fn add(&mut self, model: &str, prompt: Vec<u32>, params: SamplingParams) -> Result<u64> {
+        let idx = self.entry_idx(model)?;
+        if prompt.is_empty() || params.max_new_tokens == 0 {
+            bail!("empty prompt or max_new_tokens == 0");
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries[idx].sched.waiting.push_back(Request::new(id, prompt, params));
+        Ok(id)
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.entries.iter().any(|e| e.sched.has_work())
+    }
+
+    pub fn loaded_bytes(&self) -> usize {
+        self.entries.iter().filter_map(|e| e.loaded.as_ref().map(|l| l.bytes)).sum()
+    }
+
+    pub fn is_loaded(&self, name: &str) -> bool {
+        self.entry_idx(name).is_ok_and(|i| self.entries[i].loaded.is_some())
+    }
+
+    /// Load model `idx`, evicting least-recently-used idle models if needed.
+    fn ensure_loaded(&mut self, idx: usize) -> Result<bool> {
+        if self.entries[idx].loaded.is_some() {
+            return Ok(true);
+        }
+        let dt = self.cfg.dtype;
+        let wb = self.entries[idx].weight_bytes;
+        // Block bytes need the model's KV shape; read it from config without loading weights.
+        let spec = models::peek_spec(&self.entries[idx].path)?;
+        let block_bytes = KvCache::bytes(spec.n_layers, self.cfg.block_size, spec.kv_width(), dt);
+        let min_need = wb + block_bytes * self.cfg.kv_blocks.unwrap_or(self.cfg.min_kv_blocks);
+        while self.loaded_bytes() + min_need > self.cfg.mem_budget {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| *i != idx && e.sched.running.is_empty())
+                .filter_map(|(i, e)| e.loaded.as_ref().map(|l| (l.last_used, i)))
+                .min();
+            let Some((_, v)) = victim else { return Ok(false) };
+            self.entries[v].loaded = None;
+            self.stats.evictions += 1;
+        }
+        let free = self.cfg.mem_budget - self.loaded_bytes() - wb;
+        let n_blocks = self.cfg.kv_blocks.unwrap_or_else(|| (free.min(self.cfg.max_kv_bytes) / block_bytes).max(self.cfg.min_kv_blocks));
+        let e = &mut self.entries[idx];
+        let model = models::load(&e.path, dt, &self.cfg.device)?;
+        let s = model.spec();
+        let kv = KvCache::new(s.n_layers, n_blocks * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
+        e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + n_blocks * block_bytes, last_used: self.clock });
+        self.stats.loads += 1;
+        Ok(true)
+    }
+
+    /// Run one engine step for one model. Returns requests that finished.
+    pub fn step(&mut self) -> Result<Vec<Finished>> {
+        let n = self.entries.len();
+        for k in 0..n {
+            let idx = (self.rr + k) % n;
+            if !self.entries[idx].sched.has_work() {
+                continue;
+            }
+            if !self.ensure_loaded(idx)? {
+                self.want_load.get_or_insert(idx);
+                continue;
+            }
+            if self.want_load == Some(idx) {
+                self.want_load = None;
+            }
+            self.rr = idx + 1;
+            return self.step_model(idx);
+        }
+        if self.has_work() {
+            bail!("no model with pending work can be loaded within the memory budget");
+        }
+        Ok(vec![])
+    }
+
+    fn step_model(&mut self, idx: usize) -> Result<Vec<Finished>> {
+        self.clock += 1;
+        self.stats.steps += 1;
+        let admit = self.want_load.is_none_or(|w| w == idx);
+        let bs = self.cfg.block_size;
+        let e = &mut self.entries[idx];
+        let l = e.loaded.as_mut().unwrap();
+        l.last_used = self.clock;
+        let (plan, mut done) = e.sched.schedule(&mut l.pool, admit);
+        if plan.is_empty() {
+            return Ok(done);
+        }
+        let spec = l.model.spec().clone();
+        let logits = {
+            let work: Vec<SeqWork> = plan
+                .iter()
+                .map(|&(i, q)| {
+                    let r = &e.sched.running[i];
+                    SeqWork { tokens: &r.tokens[r.num_computed..r.num_computed + q], start: r.num_computed, blocks: &r.blocks, need_logits: e.sched.needs_logits(i, q) }
+                })
+                .collect();
+            let b = BatchInput::build(&work, bs, &spec.windows, &self.cfg.device)?;
+            let out = l.model.forward(&b, &l.kv)?;
+            if b.n_logits == 0 { vec![] } else { out.to_vec2::<f32>()? }
+        };
+        done.extend(e.sched.commit(&plan, &logits, &mut l.pool, &spec.eos, spec.max_pos));
+        Ok(done)
+    }
+
+    /// Step until every queued request has finished.
+    pub fn run_until_idle(&mut self) -> Result<Vec<Finished>> {
+        let mut all = vec![];
+        while self.has_work() {
+            all.extend(self.step()?);
+        }
+        Ok(all)
+    }
+}
