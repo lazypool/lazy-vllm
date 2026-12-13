@@ -8,6 +8,8 @@ use anyhow::{Result, bail};
 use candle_core::{DType, Device, Tensor};
 use std::path::Path;
 
+pub mod gemma;
+pub mod gpt2;
 pub mod llama;
 
 /// What the engine needs to know to size and drive the KV cache.
@@ -36,20 +38,24 @@ pub trait ModelAdapter: Send {
     fn forward(&self, b: &BatchInput, kv: &KvCache) -> Result<Tensor>;
 }
 
-pub fn load(dir: &Path, dtype: DType, dev: &Device) -> Result<Box<dyn ModelAdapter>> {
-    let cfg = RawConfig::load(dir)?;
+pub fn load(dir: &Path, overrides: &serde_json::Value, dtype: DType, dev: &Device) -> Result<Box<dyn ModelAdapter>> {
+    let cfg = RawConfig::load(dir, overrides)?;
     let wts = Weights::load(dir, dtype, dev)?;
     Ok(match cfg.architecture() {
         "LlamaForCausalLM" | "Qwen2ForCausalLM" | "MistralForCausalLM" => Box::new(llama::Llama::load(&cfg, &wts)?),
+        "Gemma2ForCausalLM" | "Gemma3ForCausalLM" => Box::new(gemma::Gemma::load(&cfg, &wts)?),
+        "GPT2LMHeadModel" => Box::new(gpt2::Gpt2::load(&cfg, &wts)?),
         a => bail!("unsupported architecture {a:?}"),
     })
 }
 
 /// KV shape and limits from config.json alone (used to size pools before loading).
-pub fn peek_spec(dir: &Path) -> Result<ModelSpec> {
-    let cfg = RawConfig::load(dir)?;
+pub fn peek_spec(dir: &Path, overrides: &serde_json::Value) -> Result<ModelSpec> {
+    let cfg = RawConfig::load(dir, overrides)?;
     match cfg.architecture() {
         "LlamaForCausalLM" | "Qwen2ForCausalLM" | "MistralForCausalLM" => llama::spec(&cfg),
+        "Gemma2ForCausalLM" | "Gemma3ForCausalLM" => gemma::spec(&cfg),
+        "GPT2LMHeadModel" => gpt2::spec(&cfg),
         a => bail!("unsupported architecture {a:?}"),
     }
 }

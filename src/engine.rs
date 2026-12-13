@@ -4,7 +4,7 @@ use crate::batch::{BatchInput, SeqWork};
 use crate::kv::{BlockPool, KvCache};
 use crate::models::{self, ModelAdapter};
 use crate::sampler::SamplingParams;
-use crate::scheduler::{Finished, Request, SchedConfig, Scheduler};
+use crate::scheduler::{Finished, Request, SchedConfig, Scheduler, StepOut};
 use anyhow::{Result, bail};
 use candle_core::{DType, Device};
 use std::path::PathBuf;
@@ -24,6 +24,10 @@ pub struct EngineConfig {
     pub min_kv_blocks: usize,
     /// Force an exact pool size (tests).
     pub kv_blocks: Option<usize>,
+    pub prefix_caching: bool,
+    /// Argmax on the device for all-greedy steps (transfers n ids instead of
+    /// n x vocab logits). Kept after an A/B test.
+    pub gpu_argmax: bool,
 }
 
 impl EngineConfig {
@@ -38,6 +42,8 @@ impl EngineConfig {
             max_kv_bytes: 4 << 30,
             min_kv_blocks: 64,
             kv_blocks: None,
+            prefix_caching: true,
+            gpu_argmax: true,
         }
     }
 }
@@ -54,6 +60,8 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub weight_bytes: usize,
+    /// config.json keys replaced at load (tests: window / rope overrides).
+    pub overrides: serde_json::Value,
     pub sched: Scheduler,
     pub loaded: Option<Loaded>,
 }
@@ -83,13 +91,18 @@ impl Engine {
 
     /// Register a model directory under `name`; weights load lazily on first use.
     pub fn register(&mut self, name: &str, path: impl Into<PathBuf>) -> Result<()> {
+        self.register_with(name, path, serde_json::Value::Null)
+    }
+
+    pub fn register_with(&mut self, name: &str, path: impl Into<PathBuf>, overrides: serde_json::Value) -> Result<()> {
         let path = path.into();
+        models::peek_spec(&path, &overrides)?; // fail fast on unsupported configs
         let weight_bytes = crate::weights::estimate_bytes(&path, self.cfg.dtype)?;
         if weight_bytes > self.cfg.mem_budget {
             bail!("model {name} ({weight_bytes} B) exceeds the memory budget");
         }
-        let sc = SchedConfig { block_size: self.cfg.block_size, max_batch_tokens: self.cfg.max_batch_tokens, max_seqs: self.cfg.max_seqs };
-        self.entries.push(Entry { name: name.into(), path, weight_bytes, sched: Scheduler::new(sc), loaded: None });
+        let sc = SchedConfig { block_size: self.cfg.block_size, max_batch_tokens: self.cfg.max_batch_tokens, max_seqs: self.cfg.max_seqs, prefix_caching: self.cfg.prefix_caching };
+        self.entries.push(Entry { name: name.into(), path, weight_bytes, overrides, sched: Scheduler::new(sc), loaded: None });
         Ok(())
     }
 
@@ -128,7 +141,7 @@ impl Engine {
         let dt = self.cfg.dtype;
         let wb = self.entries[idx].weight_bytes;
         // Block bytes need the model's KV shape; read it from config without loading weights.
-        let spec = models::peek_spec(&self.entries[idx].path)?;
+        let spec = models::peek_spec(&self.entries[idx].path, &self.entries[idx].overrides)?;
         let block_bytes = KvCache::bytes(spec.n_layers, self.cfg.block_size, spec.kv_width(), dt);
         let min_need = wb + block_bytes * self.cfg.kv_blocks.unwrap_or(self.cfg.min_kv_blocks);
         while self.loaded_bytes() + min_need > self.cfg.mem_budget {
@@ -146,7 +159,7 @@ impl Engine {
         let free = self.cfg.mem_budget - self.loaded_bytes() - wb;
         let n_blocks = self.cfg.kv_blocks.unwrap_or_else(|| (free.min(self.cfg.max_kv_bytes) / block_bytes).max(self.cfg.min_kv_blocks));
         let e = &mut self.entries[idx];
-        let model = models::load(&e.path, dt, &self.cfg.device)?;
+        let model = models::load(&e.path, &e.overrides, dt, &self.cfg.device)?;
         let s = model.spec();
         let kv = KvCache::new(s.n_layers, n_blocks * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
         e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + n_blocks * block_bytes, last_used: self.clock });
@@ -201,7 +214,13 @@ impl Engine {
                 .collect();
             let b = BatchInput::build(&work, bs, &spec.windows, &self.cfg.device)?;
             let out = l.model.forward(&b, &l.kv)?;
-            if b.n_logits == 0 { vec![] } else { out.to_vec2::<f32>()? }
+            if b.n_logits == 0 {
+                StepOut::Tokens(vec![])
+            } else if self.cfg.gpu_argmax && e.sched.all_greedy(&plan) {
+                StepOut::Tokens(out.argmax(1)?.to_vec1::<u32>()?)
+            } else {
+                StepOut::Logits(out.to_vec2::<f32>()?)
+            }
         };
         done.extend(e.sched.commit(&plan, &logits, &mut l.pool, &spec.eos, spec.max_pos));
         Ok(done)

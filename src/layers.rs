@@ -63,6 +63,27 @@ impl RmsNorm {
     }
 }
 
+/// LayerNorm with bias, statistics in f32 (as torch does for half types).
+pub struct LayerNorm {
+    w: Tensor,
+    b: Tensor,
+    eps: f64,
+}
+
+impl LayerNorm {
+    pub fn load(wts: &Weights, name: &str, eps: f64) -> Result<Self> {
+        Ok(Self { w: wts.get_as(&format!("{name}.weight"), DType::F32)?, b: wts.get_as(&format!("{name}.bias"), DType::F32)?, eps })
+    }
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let dt = x.dtype();
+        let xf = x.to_dtype(DType::F32)?;
+        let xc = xf.broadcast_sub(&xf.mean_keepdim(D::Minus1)?)?;
+        let var = xc.sqr()?.mean_keepdim(D::Minus1)?;
+        let y = xc.broadcast_mul(&(var + self.eps)?.sqrt()?.recip()?)?;
+        Ok(y.broadcast_mul(&self.w)?.broadcast_add(&self.b)?.to_dtype(dt)?)
+    }
+}
+
 /// Precomputed cos/sin tables (f32 -> model dtype, as vLLM's cos_sin_cache).
 pub struct Rope {
     cos: Tensor,

@@ -10,8 +10,14 @@ pub struct RawConfig {
 }
 
 impl RawConfig {
-    pub fn load(dir: &Path) -> Result<Self> {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    /// Load config.json, then shallow-merge `overrides` (an object) on top.
+    pub fn load(dir: &Path, overrides: &Value) -> Result<Self> {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+        if let (Some(o), Some(m)) = (overrides.as_object(), v.as_object_mut()) {
+            for (k, x) in o {
+                m.insert(k.clone(), x.clone());
+            }
+        }
         let gen_cfg = std::fs::read_to_string(dir.join("generation_config.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())

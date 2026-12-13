@@ -51,6 +51,7 @@ pub struct SchedConfig {
     /// Token budget per step; prompts longer than this are prefilled in chunks.
     pub max_batch_tokens: usize,
     pub max_seqs: usize,
+    pub prefix_caching: bool,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -65,6 +66,13 @@ pub struct Scheduler {
     pub waiting: VecDeque<Request>,
     pub running: Vec<Request>,
     pub stats: SchedStats,
+}
+
+/// Model output for the rows that needed logits: full logits (CPU sampling) or
+/// tokens already chosen on the device (greedy-only steps, A/B candidate).
+pub enum StepOut {
+    Logits(Vec<Vec<f32>>),
+    Tokens(Vec<u32>),
 }
 
 /// (index into `running`, number of tokens to compute this step).
@@ -146,7 +154,7 @@ impl Scheduler {
             }
             let mut r = self.waiting.pop_front().unwrap();
             // Prefix lookup over full blocks, never covering the last token (its logits are needed).
-            let n_full = (r.tokens.len() - 1) / bs;
+            let n_full = if self.cfg.prefix_caching { (r.tokens.len() - 1) / bs } else { 0 };
             let mut parent = 0u128;
             for j in 0..n_full {
                 let toks = &r.tokens[j * bs..(j + 1) * bs];
@@ -184,10 +192,15 @@ impl Scheduler {
         r.num_computed + q == r.tokens.len()
     }
 
-    /// Apply a finished step. `logits` holds one row per plan entry that needed logits, in plan order.
-    pub fn commit(&mut self, plan: &Plan, logits: &[Vec<f32>], pool: &mut BlockPool, eos: &[u32], max_pos: usize) -> Vec<Finished> {
+    /// True when every sequence completing this step samples greedily.
+    pub fn all_greedy(&self, plan: &Plan) -> bool {
+        plan.iter().all(|&(i, _)| self.running[i].params.temperature <= 0.0)
+    }
+
+    /// Apply a finished step. `out` holds one entry per plan entry that needed logits, in plan order.
+    pub fn commit(&mut self, plan: &Plan, out: &StepOut, pool: &mut BlockPool, eos: &[u32], max_pos: usize) -> Vec<Finished> {
         let bs = self.cfg.block_size;
-        let mut rows = logits.iter();
+        let mut k = 0;
         let mut done = Vec::new();
         self.stats.steps += 1;
         for &(idx, q) in plan {
@@ -203,7 +216,11 @@ impl Scheduler {
                 r.hashes.push(h);
             }
             if r.num_computed == r.tokens.len() {
-                let tok = sample(rows.next().expect("missing logits row"), &r.params, &mut r.rng);
+                let tok = match out {
+                    StepOut::Logits(rows) => sample(&rows[k], &r.params, &mut r.rng),
+                    StepOut::Tokens(t) => t[k],
+                };
+                k += 1;
                 r.tokens.push(tok);
                 let n_out = r.tokens.len() - r.prompt_len;
                 if n_out >= r.params.max_new_tokens || (!r.params.ignore_eos && eos.contains(&tok)) || r.tokens.len() >= max_pos {

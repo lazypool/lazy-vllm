@@ -12,10 +12,12 @@ import torch
 from safetensors.torch import load_file
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
+OVERRIDE = {}  # config.json keys replaced (mirrors Engine::register_with)
 
 
 def load_cfg(d):
     c = json.loads((Path(d) / "config.json").read_text())
+    c.update(OVERRIDE)
     rp = dict(c.get("rope_parameters") or c.get("rope_scaling") or {})
     if "type" in rp:
         rp.setdefault("rope_type", rp.pop("type"))
@@ -132,7 +134,101 @@ class Llama:
         return (x @ self.head.T).float()
 
 
-ARCH = {"LlamaForCausalLM": Llama, "Qwen2ForCausalLM": Llama, "Qwen3ForCausalLM": Llama}
+class Gemma:
+    """Gemma2 / Gemma3 text: (1+w) norms, sandwich norms, GeGLU, scaled embeddings,
+    softcaps (G2), sliding windows, q/k norm + local rope base (G3)."""
+
+    def __init__(self, d, dtype, window_override=None):
+        c = self.c = load_cfg(d)
+        self.w = load_weights(d, dtype)
+        self.dtype = dtype
+        self.g3 = c["model_type"].startswith("gemma3")
+        self.H, self.KV, self.D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        self.eps = c.get("rms_norm_eps", 1e-6)
+        n = c["num_hidden_layers"]
+        if "layer_types" in c:
+            self.sliding = [t == "sliding_attention" for t in c["layer_types"]]
+        elif self.g3:
+            pat = c.get("sliding_window_pattern", 6)
+            self.sliding = [(i + 1) % pat != 0 for i in range(n)]
+        else:
+            self.sliding = [i % 2 == 0 for i in range(n)]
+        self.window = window_override or c["sliding_window"]
+        mp = c.get("max_position_embeddings", 8192)
+        rp = c.get("rope_parameters") or {}
+        if "full_attention" in rp:
+            g, l = dict(rp["full_attention"]), dict(rp.get("sliding_attention", rp["full_attention"]))
+            g.setdefault("rope_type", "default"); l.setdefault("rope_type", "default")
+        else:
+            g = c["_rope"]
+            l = {"rope_type": "default", "rope_theta": c["rope_local_base_freq"]} if "rope_local_base_freq" in c else g
+        self.rg = rope_cos_sin(g, self.D, mp, dtype)
+        self.rl = rope_cos_sin(l, self.D, mp, dtype)
+        self.scale = c.get("query_pre_attn_scalar", self.D) ** -0.5
+        self.softcap = c.get("attn_logit_softcapping")
+        self.final_cap = c.get("final_logit_softcapping")
+        self.act = lambda x: torch.nn.functional.gelu(x, approximate="tanh")
+
+    def norm(self, x, n):
+        return rms_norm(x, self.w[n + ".weight"], self.eps, offset=True)
+
+    def forward(self, ids):
+        w, T = self.w, len(ids)
+        x = w["model.embed_tokens.weight"][torch.tensor(ids, device=DEV)]
+        x = x * torch.tensor(self.c["hidden_size"] ** 0.5, dtype=self.dtype)
+        for i in range(self.c["num_hidden_layers"]):
+            p = f"model.layers.{i}."
+            h = self.norm(x, p + "input_layernorm")
+            q = (h @ w[p + "self_attn.q_proj.weight"].T).view(T, self.H, self.D)
+            k = (h @ w[p + "self_attn.k_proj.weight"].T).view(T, self.KV, self.D)
+            v = (h @ w[p + "self_attn.v_proj.weight"].T).view(T, self.KV, self.D)
+            if self.g3:
+                q, k = self.norm(q, p + "self_attn.q_norm"), self.norm(k, p + "self_attn.k_norm")
+            cos, sin = self.rl if (self.g3 and self.sliding[i]) else self.rg
+            q, k = apply_rope(q, cos[:T], sin[:T]), apply_rope(k, cos[:T], sin[:T])
+            a = attention(q, k, v, self.scale, self.softcap, self.window if self.sliding[i] else None)
+            x = x + self.norm(a @ w[p + "self_attn.o_proj.weight"].T, p + "post_attention_layernorm")
+            h = self.norm(x, p + "pre_feedforward_layernorm")
+            h = self.act(h @ w[p + "mlp.gate_proj.weight"].T) * (h @ w[p + "mlp.up_proj.weight"].T)
+            x = x + self.norm(h @ w[p + "mlp.down_proj.weight"].T, p + "post_feedforward_layernorm")
+        x = self.norm(x, "model.norm")
+        lg = x @ w["model.embed_tokens.weight"].T
+        if self.final_cap:
+            lg = torch.tanh(lg / self.final_cap) * self.final_cap
+        return lg.float()
+
+
+class Gpt2:
+    """GPT-2: learned positions, LayerNorm+bias, Conv1D weights ([in, out]), gelu_new."""
+
+    def __init__(self, d, dtype):
+        c = self.c = load_cfg(d)
+        w = load_weights(d, dtype)
+        self.w = {k.removeprefix("transformer."): v for k, v in w.items()}
+        self.H = c["n_head"]
+        self.D = c["n_embd"] // self.H
+        self.eps = c.get("layer_norm_epsilon", 1e-5)
+
+    def ln(self, x, n):
+        return torch.nn.functional.layer_norm(x.float(), (x.shape[-1],), self.w[n + ".weight"].float(), self.w[n + ".bias"].float(), self.eps).to(x.dtype)
+
+    def conv(self, x, n):
+        return x @ self.w[n + ".weight"] + self.w[n + ".bias"]
+
+    def forward(self, ids):
+        w, T = self.w, len(ids)
+        x = w["wte.weight"][torch.tensor(ids, device=DEV)] + w["wpe.weight"][:T]
+        for i in range(self.c["n_layer"]):
+            p = f"h.{i}."
+            q, k, v = self.conv(self.ln(x, p + "ln_1"), p + "attn.c_attn").split(self.H * self.D, -1)
+            a = attention(q.view(T, self.H, self.D), k.view(T, self.H, self.D), v.view(T, self.H, self.D), self.D ** -0.5)
+            x = x + self.conv(a, p + "attn.c_proj")
+            h = self.conv(self.ln(x, p + "ln_2"), p + "mlp.c_fc")
+            x = x + self.conv(torch.nn.functional.gelu(h, approximate="tanh"), p + "mlp.c_proj")
+        return (self.ln(x, "ln_f") @ w["wte.weight"].T).float()
+
+
+ARCH = {"GPT2LMHeadModel": Gpt2, "Gemma2ForCausalLM": Gemma, "Gemma3ForCausalLM": Gemma, "LlamaForCausalLM": Llama, "Qwen2ForCausalLM": Llama, "Qwen3ForCausalLM": Llama}
 
 
 def load_model(d, dtype):
@@ -176,6 +272,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "golden":
         dt = {"f32": torch.float32, "bf16": torch.bfloat16}[sys.argv[5] if len(sys.argv) > 5 else "f32"]
+        if len(sys.argv) > 6:
+            OVERRIDE.update(json.loads(sys.argv[6]))
         golden(sys.argv[2], sys.argv[3], sys.argv[4], dt)
     elif cmd == "check-hf":
         check_hf(sys.argv[2])

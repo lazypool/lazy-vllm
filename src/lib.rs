@@ -7,3 +7,4 @@ pub mod models;
 pub mod sampler;
 pub mod scheduler;
 pub mod weights;
+pub mod server;
