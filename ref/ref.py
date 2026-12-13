@@ -259,7 +259,8 @@ def golden(d, fixture, out, dtype):
 def check_hf(d):
     from transformers import AutoModelForCausalLM
     m = load_model(d, torch.float32)
-    hf = AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32).to(DEV).eval()
+    # eager: HF's SDPA path silently drops Gemma2's attention softcap (vLLM applies it).
+    hf = AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32, attn_implementation="eager").to(DEV).eval()
     ids = list(range(100, 164))
     a = m.forward(ids)
     b = hf(torch.tensor([ids], device=DEV)).logits[0].float()
