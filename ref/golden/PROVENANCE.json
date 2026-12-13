@@ -108,6 +108,21 @@
    "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
    "torch": "2.11.0+cu130",
    "transformers": "5.8.1"
+  },
+  "gpt2-f32.json": {
+   "date": "2026-12-13",
+   "device": "cuda",
+   "dtype": "torch.float32",
+   "fixture": "fixture-gpt2.json",
+   "fixture_blob": "9082ccc2e8a6f9835c649423e63b618f7e3e4172",
+   "make_fixture_py_blob": "6fe6a8460b1a362c21aacfbca6ffff654e9f662c",
+   "model_dir": "gpt2",
+   "override": {},
+   "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
+   "repo": "openai-community/gpt2",
+   "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+   "torch": "2.11.0+cu130",
+   "transformers": "5.8.1"
   }
  },
  "hf_check": {
@@ -167,6 +182,18 @@
    "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
    "repo": "unsloth/gemma-3-1b-it",
    "revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
+   "tokens": 64,
+   "torch": "2.11.0+cu130",
+   "transformers": "5.8.1"
+  },
+  "gpt2": {
+   "attn_implementation": "eager",
+   "date": "2026-12-13",
+   "dtype": "float32",
+   "max_abs_logit_diff": 0.0001983642578125,
+   "ref_py_blob": "175c9cd24fd0dfc6b1591dfe662ead9c6516763b",
+   "repo": "openai-community/gpt2",
+   "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
    "tokens": 64,
    "torch": "2.11.0+cu130",
    "transformers": "5.8.1"
