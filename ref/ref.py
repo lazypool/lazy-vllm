@@ -276,7 +276,7 @@ def golden(d, fixture, out, dtype):
             outs.append(tok)
             margins.append(float(top.values[0] - top.values[1]))
             ids.append(tok)
-        res.append({"prompt": r["prompt"], "max_new": r["max_new"], "output": outs, "min_margin": min(margins)})
+        res.append({"prompt": r["prompt"], "max_new": r["max_new"], "output": outs, "min_margin": min(margins), "margins": margins})
         print(f"req len={len(r['prompt'])} new={r['max_new']} min_margin={min(margins):.4g}", flush=True)
     Path(out).write_text(json.dumps({"model": Path(d).name, "dtype": str(dtype), "requests": res}))
     record("golden", Path(out).name, {
