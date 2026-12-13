@@ -6,13 +6,39 @@ Rust engine. Writes golden greedy outputs to JSON.
 usage: ref.py golden <model_dir> <fixture.json> <out.json> [--dtype f32|bf16]
        ref.py check-hf <model_dir>      # compare full logits vs HF transformers
 """
-import json, math, sys
+import datetime, hashlib, json, math, sys
 from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 OVERRIDE = {}  # config.json keys replaced (mirrors Engine::register_with)
+
+
+HERE = Path(__file__).resolve().parent
+PROVENANCE = HERE / "golden" / "PROVENANCE.json"
+
+
+def git_blob(path):
+    """Git blob hash of a file (same as `git hash-object`), no repository needed."""
+    b = Path(path).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+
+
+def model_source(d):
+    """{repo, revision} written by tools/fetch_model.py next to the weights."""
+    f = Path(d) / ".source.json"
+    return json.loads(f.read_text()) if f.exists() else {"repo": None, "revision": None}
+
+
+def record(section, key, entry):
+    """Merge one entry into ref/golden/PROVENANCE.json."""
+    import transformers
+    prov = json.loads(PROVENANCE.read_text()) if PROVENANCE.exists() else {}
+    entry = {**entry, "torch": torch.__version__, "transformers": transformers.__version__,
+             "ref_py_blob": git_blob(HERE / "ref.py"), "date": datetime.date.today().isoformat()}
+    prov.setdefault(section, {})[key] = entry
+    PROVENANCE.write_text(json.dumps(prov, indent=1, sort_keys=True) + "\n")
 
 
 def load_cfg(d):
@@ -253,6 +279,11 @@ def golden(d, fixture, out, dtype):
         res.append({"prompt": r["prompt"], "max_new": r["max_new"], "output": outs, "min_margin": min(margins)})
         print(f"req len={len(r['prompt'])} new={r['max_new']} min_margin={min(margins):.4g}", flush=True)
     Path(out).write_text(json.dumps({"model": Path(d).name, "dtype": str(dtype), "requests": res}))
+    record("golden", Path(out).name, {
+        **model_source(d), "model_dir": Path(d).name, "dtype": str(dtype), "override": OVERRIDE,
+        "fixture": Path(fixture).name, "fixture_blob": git_blob(fixture),
+        "make_fixture_py_blob": git_blob(HERE / "make_fixture.py"), "device": DEV,
+    })
 
 
 @torch.no_grad()
@@ -266,6 +297,7 @@ def check_hf(d):
     b = hf(torch.tensor([ids], device=DEV)).logits[0].float()
     diff = (a - b).abs().max().item()
     print(f"max |ref - hf| over 64 tokens: {diff:.3e}  argmax agree: {(a.argmax(-1) == b.argmax(-1)).float().mean().item():.3f}")
+    record("hf_check", Path(d).name, {**model_source(d), "max_abs_logit_diff": diff, "attn_implementation": "eager", "dtype": "float32", "tokens": len(ids)})
     assert diff < 1e-3, diff
 
 
