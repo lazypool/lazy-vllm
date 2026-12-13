@@ -11,6 +11,7 @@ use std::path::Path;
 pub mod gemma;
 pub mod gpt2;
 pub mod llama;
+pub mod qwen3;
 
 /// What the engine needs to know to size and drive the KV cache.
 #[derive(Clone, Debug)]
@@ -45,6 +46,7 @@ pub fn load(dir: &Path, overrides: &serde_json::Value, dtype: DType, dev: &Devic
         "LlamaForCausalLM" | "Qwen2ForCausalLM" | "MistralForCausalLM" => Box::new(llama::Llama::load(&cfg, &wts)?),
         "Gemma2ForCausalLM" | "Gemma3ForCausalLM" => Box::new(gemma::Gemma::load(&cfg, &wts)?),
         "GPT2LMHeadModel" => Box::new(gpt2::Gpt2::load(&cfg, &wts)?),
+        "Qwen3ForCausalLM" => Box::new(qwen3::load(&cfg, &wts)?),
         a => bail!("unsupported architecture {a:?}"),
     })
 }
@@ -56,6 +58,7 @@ pub fn peek_spec(dir: &Path, overrides: &serde_json::Value) -> Result<ModelSpec>
         "LlamaForCausalLM" | "Qwen2ForCausalLM" | "MistralForCausalLM" => llama::spec(&cfg),
         "Gemma2ForCausalLM" | "Gemma3ForCausalLM" => gemma::spec(&cfg),
         "GPT2LMHeadModel" => gpt2::spec(&cfg),
+        "Qwen3ForCausalLM" => llama::spec(&cfg),
         a => bail!("unsupported architecture {a:?}"),
     }
 }

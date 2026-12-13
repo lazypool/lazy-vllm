@@ -40,3 +40,15 @@ fn qwen25_batched() {
 fn qwen25_prefix() {
     prefix("Qwen2.5-0.5B")
 }
+#[test]
+fn qwen3_batched() {
+    batched("Qwen3-0.6B")
+}
+#[test]
+fn qwen3_prefix() {
+    prefix("Qwen3-0.6B")
+}
+#[test]
+fn qwen3_tiny_pool() {
+    tiny_pool("Qwen3-0.6B")
+}

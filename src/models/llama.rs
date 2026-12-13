@@ -1,6 +1,6 @@
 //! Llama family (vllm/model_executor/models/llama.py): pre-norm RMSNorm,
 //! fused QKV with optional bias, RoPE (neox style), SwiGLU, optional tied head.
-//! Also covers Qwen2 (QKV bias, no o_proj bias) and, via `QkNorm`, Qwen3.
+//! Also covers Qwen2 (QKV bias, no o_proj bias); `qwen3.rs` adds q/k norm.
 use super::{ModelAdapter, ModelSpec, embed};
 use crate::batch::BatchInput;
 use crate::config::{RawConfig, RopeSpec};
@@ -72,6 +72,7 @@ impl Llama {
         let attn_bias = cfg.bool_or("attention_bias", cfg.bool_or("bias", false));
         let (qkv_bias, o_bias) = match cfg.model_type() {
             "qwen2" => (true, false),
+            "qwen3" => (attn_bias, false),
             _ => (cfg.bool_or("qkv_bias", attn_bias), attn_bias),
         };
         if cfg.bool_or("use_sliding_window", false) {
