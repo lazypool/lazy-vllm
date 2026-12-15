@@ -1,6 +1,8 @@
 pub mod batch;
 pub mod config;
 pub mod engine;
+pub mod graph;
+pub mod kernels;
 pub mod kv;
 pub mod layers;
 pub mod models;

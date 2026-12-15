@@ -1,7 +1,7 @@
 //! Benchmarks. Each scenario runs 1 warm-up + N timed repeats and prints raw numbers.
 //! usage: bench <scenario> <model_dir> [--dtype bf16|f32] [--reps 5]
 //! scenarios: batching | prefix | chunked (baselines, informational)
-//!            gpu-argmax (A/B deletion candidate; the custom decode kernel was deleted after losing its A/B)
+//!            gpu-argmax, cuda-graph (A/B with a keep threshold; both kept)
 use anyhow::{Result, bail};
 use candle_core::{DType, Device};
 use lazy_vllm::engine::{Engine, EngineConfig};
@@ -189,7 +189,7 @@ fn ab(cx: &Ctx, reps: usize, name: &str, n: usize, prompt: usize, f: fn(&mut Eng
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() < 2 {
-        bail!("usage: bench <batching|prefix|chunked> <model_dir> [--dtype bf16|f32] [--reps N]");
+        bail!("usage: bench <batching|prefix|chunked|gpu-argmax|cuda-graph> <model_dir> [--dtype bf16|f32] [--reps N]");
     }
     let mut dtype = DType::BF16;
     let mut reps = 5;
@@ -210,6 +210,7 @@ fn main() -> Result<()> {
         "prefix" => prefix(&cx, reps),
         "chunked" => chunked(&cx, reps),
         "gpu-argmax" => ab(&cx, reps, "GPU greedy argmax", 32, 64, |c, on| c.gpu_argmax = on, 0.95),
+        "cuda-graph" => ab(&cx, reps, "CUDA-graph decode", 16, 128, |c, on| c.cuda_graph = on, 0.80),
         s => bail!("unknown scenario {s}"),
     }
 }

@@ -82,12 +82,16 @@ pub fn greedy(n: usize) -> SamplingParams {
 
 /// All fixture requests submitted at once (continuous batching + chunked prefill).
 pub fn batched(model: &str) {
-    batched_with(model, "", |_| {})
+    let Some(e) = batched_with(model, "", |_| {}) else { return };
+    if e.cfg.device.is_cuda() {
+        let g = e.entries[0].loaded.as_ref().unwrap().graphs.as_ref().expect("CUDA-graph decode never ran");
+        assert!(g.replays > 0, "CUDA-graph decode never replayed");
+    }
 }
 
 /// `batched` with engine options changed (A/B candidates must keep outputs identical).
-pub fn batched_with(model: &str, tag: &str, f: impl FnOnce(&mut lazy_vllm::engine::EngineConfig)) {
-    let Some(g) = golden(model, "f32") else { return };
+pub fn batched_with(model: &str, tag: &str, f: impl FnOnce(&mut lazy_vllm::engine::EngineConfig)) -> Option<Engine> {
+    let g = golden(model, "f32")?;
     let _g = gpu();
     let mut e = engine(DType::F32, f);
     e.register(model, models_dir().join(model)).unwrap();
@@ -96,6 +100,7 @@ pub fn batched_with(model: &str, tag: &str, f: impl FnOnce(&mut lazy_vllm::engin
     assert_matches(&format!("{model} batched{tag}"), &g, &ids, &done);
     let pool = &e.entries[0].loaded.as_ref().unwrap().pool;
     assert_eq!(pool.num_free(), pool.num_blocks(), "blocks leaked");
+    Some(e)
 }
 
 /// Requests one at a time: later ones must hit the prefix cache and still match.

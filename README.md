@@ -9,7 +9,7 @@ the engine is independent.
 
 ```sh
 cargo build --release                  # CPU
-cargo build --release --features cuda  # CUDA (needs nvcc / CUDA toolkit)
+CUDA_COMPUTE_CAP=89 cargo build --release --features cuda  # CUDA (nvcc builds kernels/*.cu)
 ```
 
 ## Serve
@@ -20,7 +20,8 @@ target/release/lazy-vllm serve --model llama=/models/Llama-3.2-1B --model gemma=
 curl -s localhost:8000/v1/completions -d '{"model":"gemma","prompt":"The river","max_tokens":32}'
 ```
 
-Models load on their first request. When the byte budget is full, the least
+Pure-decode steps replay per-batch-size CUDA graphs (captured on first use);
+prefill and mixed steps run eagerly. Models load on their first request. When the byte budget is full, the least
 recently used model with no running requests is evicted (its prefix cache goes
 with it). Its queued requests wait and reload it later.
 

@@ -28,6 +28,9 @@ pub struct EngineConfig {
     /// Argmax on the device for all-greedy steps (transfers n ids instead of
     /// n x vocab logits). Kept after an A/B test.
     pub gpu_argmax: bool,
+    /// Replay pure-decode steps from captured CUDA graphs (nano-vllm style).
+    /// Kept after an A/B test (decode step 0.654x Llama-3.2-1B, 0.450x Gemma3).
+    pub cuda_graph: bool,
 }
 
 impl EngineConfig {
@@ -44,6 +47,7 @@ impl EngineConfig {
             kv_blocks: None,
             prefix_caching: true,
             gpu_argmax: true,
+            cuda_graph: true,
         }
     }
 }
@@ -54,6 +58,8 @@ pub struct Loaded {
     pub pool: BlockPool,
     pub bytes: usize,
     pub last_used: u64,
+    /// Captured lazily on the first graph-eligible step.
+    pub graphs: Option<crate::graph::DecodeGraphs>,
 }
 
 pub struct Entry {
@@ -143,7 +149,8 @@ impl Engine {
         // Block bytes need the model's KV shape; read it from config without loading weights.
         let spec = models::peek_spec(&self.entries[idx].path, &self.entries[idx].overrides)?;
         let block_bytes = KvCache::bytes(spec.n_layers, self.cfg.block_size, spec.kv_width(), dt);
-        let min_need = wb + block_bytes * self.cfg.kv_blocks.unwrap_or(self.cfg.min_kv_blocks);
+        // +1: a reserved trash block (padding rows of CUDA-graph decode write there).
+        let min_need = wb + block_bytes * (self.cfg.kv_blocks.unwrap_or(self.cfg.min_kv_blocks) + 1);
         while self.loaded_bytes() + min_need > self.cfg.mem_budget {
             let victim = self
                 .entries
@@ -157,12 +164,12 @@ impl Engine {
             self.stats.evictions += 1;
         }
         let free = self.cfg.mem_budget - self.loaded_bytes() - wb;
-        let n_blocks = self.cfg.kv_blocks.unwrap_or_else(|| (free.min(self.cfg.max_kv_bytes) / block_bytes).max(self.cfg.min_kv_blocks));
+        let n_blocks = self.cfg.kv_blocks.unwrap_or_else(|| (free.min(self.cfg.max_kv_bytes) / block_bytes).saturating_sub(1).max(self.cfg.min_kv_blocks));
         let e = &mut self.entries[idx];
         let model = models::load(&e.path, &e.overrides, dt, &self.cfg.device)?;
         let s = model.spec();
-        let kv = KvCache::new(s.n_layers, n_blocks * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
-        e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + n_blocks * block_bytes, last_used: self.clock });
+        let kv = KvCache::new(s.n_layers, (n_blocks + 1) * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
+        e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + (n_blocks + 1) * block_bytes, last_used: self.clock, graphs: None });
         self.stats.loads += 1;
         Ok(true)
     }
@@ -204,7 +211,26 @@ impl Engine {
             return Ok(done);
         }
         let spec = l.model.spec().clone();
-        let logits = {
+        let greedy = self.cfg.gpu_argmax && e.sched.all_greedy(&plan);
+        let graph_ok = self.cfg.cuda_graph
+            && self.cfg.device.is_cuda()
+            && plan.len() <= self.cfg.max_seqs.min(64)
+            && plan.iter().all(|&(i, q)| q == 1 && e.sched.needs_logits(i, q));
+        let logits = if graph_ok {
+            if l.graphs.is_none() {
+                let n = l.pool.num_blocks();
+                l.graphs = Some(crate::graph::DecodeGraphs::new(self.cfg.max_seqs, spec.max_pos, bs, n as u32, n, &self.cfg.device)?);
+            }
+            let rows: Vec<crate::graph::Row> = plan
+                .iter()
+                .map(|&(i, _)| {
+                    let r = &e.sched.running[i];
+                    crate::graph::Row { token: r.tokens[r.num_computed], pos: r.num_computed, blocks: &r.blocks }
+                })
+                .collect();
+            let out = l.graphs.as_mut().unwrap().run(l.model.as_ref(), &l.kv, &rows)?;
+            if greedy { StepOut::Tokens(out.argmax(1)?.to_vec1::<u32>()?) } else { StepOut::Logits(out.to_vec2::<f32>()?) }
+        } else {
             let work: Vec<SeqWork> = plan
                 .iter()
                 .map(|&(i, q)| {
@@ -216,7 +242,7 @@ impl Engine {
             let out = l.model.forward(&b, &l.kv)?;
             if b.n_logits == 0 {
                 StepOut::Tokens(vec![])
-            } else if self.cfg.gpu_argmax && e.sched.all_greedy(&plan) {
+            } else if greedy {
                 StepOut::Tokens(out.argmax(1)?.to_vec1::<u32>()?)
             } else {
                 StepOut::Logits(out.to_vec2::<f32>()?)

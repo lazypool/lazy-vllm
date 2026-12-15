@@ -162,6 +162,9 @@ pub fn paged_attention(
     let g = c.n_heads / kvh;
     cache.0.scatter_set(write_idx, &k.reshape((t, kvh * d))?.contiguous()?, 0)?;
     cache.1.scatter_set(write_idx, &v.reshape((t, kvh * d))?.contiguous()?, 0)?;
+    if let Some(p) = &b.paged {
+        return crate::kernels::paged_decode(q, &cache.0, &cache.1, p, c);
+    }
     let masks = b.masks_for(c.window);
     let mut outs = Vec::with_capacity(1 + b.prefill.len());
     if let Some(dg) = &b.decode {

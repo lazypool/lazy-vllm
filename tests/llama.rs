@@ -30,7 +30,7 @@ fn llama32_tiny_pool() {
 /// GPU argmax is the default; keep the CPU sampling path covered too.
 #[test]
 fn llama32_batched_cpu_sampling() {
-    batched_with("Llama-3.2-1B", " (cpu sampling)", |c| c.gpu_argmax = false)
+    batched_with("Llama-3.2-1B", " (cpu sampling)", |c| c.gpu_argmax = false);
 }
 #[test]
 fn qwen25_batched() {

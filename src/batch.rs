@@ -43,8 +43,8 @@ pub struct BatchInput {
     pub n_tokens: usize,
     pub tokens: Tensor,
     pub positions: Tensor,
-    pub positions_host: Vec<u32>,
-    slots_host: Vec<u32>,
+    /// KV write slot per token `[T]` u32.
+    pub write_slots: Tensor,
     pub logits_rows: Tensor,
     pub n_logits: usize,
     pub decode: Option<DecodeGroup>,
@@ -52,6 +52,9 @@ pub struct BatchInput {
     /// Permutation mapping `cat(decode rows, prefill rows)` back to token order.
     pub perm: Option<Tensor>,
     pub masks: Vec<Masks>,
+    /// All rows are single-token decodes attended by the paged kernel
+    /// (CUDA-graph path); `decode`, `prefill` and `masks` are then empty.
+    pub paged: Option<crate::kernels::PagedDecode>,
 }
 
 fn slots_of(blocks: &[u32], bs: usize, upto: usize) -> Vec<u32> {
@@ -159,21 +162,40 @@ impl BatchInput {
             n_tokens: n,
             tokens: t(&toks)?,
             positions: t(&pos)?,
-            positions_host: pos,
-            slots_host: slots,
+            write_slots: t(&slots)?,
             n_logits: logit_rows.len(),
             logits_rows: t(&logit_rows)?,
             decode,
             prefill,
             perm,
             masks,
+            paged: None,
+        })
+    }
+
+    /// Decode-only batch over caller-owned device tensors (fixed addresses for
+    /// CUDA-graph capture/replay). Every row needs logits.
+    pub fn paged_decode(tokens: Tensor, positions: Tensor, write_slots: Tensor, logits_rows: Tensor, paged: crate::kernels::PagedDecode) -> Result<Self> {
+        let n = tokens.dim(0)?;
+        Ok(Self {
+            device: tokens.device().clone(),
+            n_tokens: n,
+            tokens,
+            positions,
+            write_slots,
+            logits_rows,
+            n_logits: n,
+            decode: None,
+            prefill: vec![],
+            perm: None,
+            masks: vec![],
+            paged: Some(paged),
         })
     }
 
     /// Scatter indices `[T, width]` for writing this step's K/V rows.
     pub fn write_index(&self, width: usize) -> Result<Tensor> {
-        let s = Tensor::from_slice(&self.slots_host, (self.n_tokens, 1), &self.device)?;
-        Ok(s.broadcast_as((self.n_tokens, width))?.contiguous()?)
+        Ok(self.write_slots.reshape((self.n_tokens, 1))?.broadcast_as((self.n_tokens, width))?.contiguous()?)
     }
 
     pub fn masks_for(&self, window: Option<usize>) -> &Masks {
