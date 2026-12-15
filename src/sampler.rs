@@ -2,6 +2,7 @@
 //! ChaCha8 stream, so its tokens do not depend on batch composition.
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -12,11 +13,30 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub seed: u64,
     pub ignore_eos: bool,
+    pub repeat_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub min_p: f32,
+    pub logit_bias: HashMap<u32, f32>,
+    pub stop_strings: Vec<String>,
 }
 
 impl Default for SamplingParams {
     fn default() -> Self {
-        Self { max_new_tokens: 16, temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, ignore_eos: false }
+        Self {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+            ignore_eos: false,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            min_p: 0.0,
+            logit_bias: HashMap::new(),
+            stop_strings: vec![],
+        }
     }
 }
 
@@ -41,16 +61,56 @@ pub fn argmax(x: &[f32]) -> u32 {
     best as u32
 }
 
-pub fn sample(logits: &[f32], p: &SamplingParams, rng: &mut ChaCha8Rng) -> u32 {
+pub fn apply_penalties(logits: &mut [f32], p: &SamplingParams, prompt: &[u32], output: &[u32]) {
+    for (&t, &b) in &p.logit_bias {
+        if let Some(x) = logits.get_mut(t as usize) {
+            *x += b;
+        }
+    }
+    if p.repeat_penalty != 1.0 {
+        let seen: HashSet<u32> = prompt.iter().chain(output).copied().collect();
+        for t in seen {
+            if let Some(x) = logits.get_mut(t as usize) {
+                *x = if *x > 0.0 { *x / p.repeat_penalty } else { *x * p.repeat_penalty };
+            }
+        }
+    }
+    if p.frequency_penalty != 0.0 || p.presence_penalty != 0.0 {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for &t in output {
+            *counts.entry(t).or_default() += 1;
+        }
+        for (t, c) in counts {
+            if let Some(x) = logits.get_mut(t as usize) {
+                *x -= p.frequency_penalty * c as f32 + p.presence_penalty;
+            }
+        }
+    }
+}
+
+pub fn sample(logits: &[f32], p: &SamplingParams, rng: &mut ChaCha8Rng, prompt: &[u32], output: &[u32]) -> u32 {
     if p.temperature <= 0.0 {
         return argmax(logits);
     }
+    let mut owned;
+    let logits = if p.logit_bias.is_empty() && p.repeat_penalty == 1.0 && p.frequency_penalty == 0.0 && p.presence_penalty == 0.0 {
+        logits
+    } else {
+        owned = logits.to_vec();
+        apply_penalties(&mut owned, p, prompt, output);
+        &owned[..]
+    };
     let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
     idx.sort_unstable_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
+    let m = logits[idx[0] as usize];
+    if p.min_p > 0.0 {
+        let floor = p.min_p.ln() * p.temperature;
+        let keep = idx.partition_point(|&i| logits[i as usize] - m >= floor).max(1);
+        idx.truncate(keep);
+    }
     if p.top_k > 0 {
         idx.truncate(p.top_k);
     }
-    let m = logits[idx[0] as usize];
     let mut probs: Vec<f32> = idx.iter().map(|&i| ((logits[i as usize] - m) / p.temperature).exp()).collect();
     let z: f32 = probs.iter().sum();
     probs.iter_mut().for_each(|x| *x /= z);

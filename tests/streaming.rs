@@ -147,3 +147,28 @@ fn chat_template_renders_and_serves() {
     let (code, v) = http::json(addr, "POST", "/v1/chat/completions", r#"{"model":"t","messages":[{"role":"tool","content":"x"}]}"#);
     assert_eq!(code, 400, "{v}");
 }
+
+#[test]
+fn stream_cuts_stop_string_like_non_stream() {
+    let dir = tiny::llama("sse-stop", None);
+    let mut e = engine(DType::F32, |_| {});
+    e.register("t", &dir).unwrap();
+    let id = e.add("t", tiny::ids("the cat sat on the mat"), greedy(16)).unwrap();
+    let out = by_id(e.run_until_idle().unwrap())[&id].output.clone();
+    let word = tiny::WORDS[out[out.len() / 2] as usize];
+    let addr = http::start(e);
+    let req = format!(r#"{{"model":"t","prompt":"the cat sat on the mat","max_tokens":16,"ignore_eos":true,"stop":["{word}"]}}"#);
+    let (code, whole) = http::json(addr, "POST", "/v1/completions", &req);
+    assert_eq!(code, 200, "{whole}");
+    assert_eq!(whole["finish_reason"], "stop");
+    assert_eq!(whole["stop_reason"], word);
+    let (frames, done) = sse(addr, "/v1/completions", &req.replace("\"ignore_eos\"", "\"stream\":true,\"ignore_eos\""));
+    assert!(done);
+    let text: String = frames.iter().map(|f| f["choices"][0]["text"].as_str().unwrap()).collect();
+    assert_eq!(text, whole["text"].as_str().unwrap());
+    assert!(!text.contains(word));
+    let last = frames.last().unwrap();
+    assert_eq!(last["choices"][0]["finish_reason"], "stop");
+    assert_eq!(last["choices"][0]["stop_reason"], word);
+    assert_eq!(frames.len() - 1, whole["token_ids"].as_array().unwrap().len());
+}

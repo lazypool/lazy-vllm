@@ -2,6 +2,7 @@ mod common;
 use candle_core::DType;
 use common::*;
 use lazy_vllm::engine::QueueFull;
+use lazy_vllm::scheduler::FinishReason;
 
 #[test]
 fn cancel_waiting_never_allocates() {
@@ -13,7 +14,7 @@ fn cancel_waiting_never_allocates() {
     assert!(!e.cancel(a));
     assert!(!e.cancel(999));
     let done = by_id(e.run_until_idle().unwrap());
-    assert!(done[&a].cancelled && done[&a].output.is_empty() && done[&a].error.is_none());
+    assert!(done[&a].finish_reason == Some(FinishReason::Cancelled) && done[&a].output.is_empty() && done[&a].error.is_none());
     assert_eq!(e.stats.loads, 0, "a cancelled queued request must not even load the model");
 
     let mut e = engine(DType::F32, |c| {
@@ -30,11 +31,11 @@ fn cancel_waiting_never_allocates() {
     assert_eq!(e.num_waiting(), 1);
     assert!(e.cancel(b));
     let done = by_id(e.step().unwrap());
-    assert!(done[&b].cancelled);
+    assert_eq!(done[&b].finish_reason, Some(FinishReason::Cancelled));
     assert_eq!(e.entries[0].loaded.as_ref().unwrap().pool.num_free(), free, "cancelling a queued request must not touch the pool");
     let done = by_id(e.run_until_idle().unwrap());
     assert_eq!(done[&a].output.len(), 8);
-    assert!(!done[&a].cancelled);
+    assert_eq!(done[&a].finish_reason, Some(FinishReason::Length));
 }
 
 #[test]
@@ -55,7 +56,7 @@ fn cancel_running_frees_blocks() {
     assert!(e.cancel(a));
     let done = by_id(e.step().unwrap());
     let f = &done[&a];
-    assert!(f.cancelled && f.error.is_none());
+    assert!(f.finish_reason == Some(FinishReason::Cancelled) && f.error.is_none());
     assert!(!f.output.is_empty() && f.output.len() < 40);
     assert!(e.entries[0].loaded.as_ref().unwrap().pool.num_free() > held, "cancelled blocks are released at the next step");
     let done = by_id(e.run_until_idle().unwrap());

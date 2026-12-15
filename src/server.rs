@@ -3,7 +3,7 @@
 use crate::chat::{self, ChatTemplate};
 use crate::engine::{Engine, QueueFull};
 use crate::sampler::SamplingParams;
-use crate::scheduler::{Finished, StepEvent};
+use crate::scheduler::{FinishReason, Finished, StepEvent};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -35,6 +35,19 @@ fn params_from(v: &Value) -> SamplingParams {
         top_p: v["top_p"].as_f64().map_or(d.top_p, |x| x as f32),
         seed: v["seed"].as_u64().unwrap_or(d.seed),
         ignore_eos: v["ignore_eos"].as_bool().unwrap_or(false),
+        repeat_penalty: v["repetition_penalty"].as_f64().or(v["repeat_penalty"].as_f64()).map_or(d.repeat_penalty, |x| x as f32),
+        frequency_penalty: v["frequency_penalty"].as_f64().map_or(d.frequency_penalty, |x| x as f32),
+        presence_penalty: v["presence_penalty"].as_f64().map_or(d.presence_penalty, |x| x as f32),
+        min_p: v["min_p"].as_f64().map_or(d.min_p, |x| x as f32),
+        logit_bias: v["logit_bias"]
+            .as_object()
+            .map(|o| o.iter().filter_map(|(k, b)| Some((k.parse().ok()?, b.as_f64()? as f32))).collect())
+            .unwrap_or_default(),
+        stop_strings: match &v["stop"] {
+            Value::String(x) => vec![x.clone()],
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            _ => d.stop_strings,
+        },
     }
 }
 
@@ -215,8 +228,21 @@ fn wait(rrx: &Receiver<Ev>) -> Result<Finished, (u16, String)> {
     }
 }
 
-fn finish_reason(f: &Finished, p: &SamplingParams) -> &'static str {
-    if f.output.len() >= p.max_new_tokens { "length" } else { "stop" }
+fn finish(f: &Finished) -> (&'static str, Value) {
+    match &f.finish_reason {
+        Some(FinishReason::Eos) => ("stop", json!("eos")),
+        Some(FinishReason::Stop(s)) => ("stop", json!(s)),
+        Some(FinishReason::Length) => ("length", Value::Null),
+        Some(FinishReason::Cancelled) => ("abort", Value::Null),
+        None => ("stop", Value::Null),
+    }
+}
+
+fn stop_cut(f: &Finished, text: &str) -> usize {
+    match &f.finish_reason {
+        Some(FinishReason::Stop(s)) => text.find(s.as_str()).unwrap_or(text.len()),
+        _ => text.len(),
+    }
 }
 
 fn usage(f: &Finished) -> Value {
@@ -226,15 +252,17 @@ fn usage(f: &Finished) -> Value {
 fn complete(p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) -> Result<Value, (u16, String)> {
     let (rrx, _abort) = submit(p, tx)?;
     let f = wait(&rrx)?;
-    let text = tok.decode(&f.output, true).unwrap_or_default();
+    let mut text = tok.decode(&f.output, true).unwrap_or_default();
+    text.truncate(stop_cut(&f, &text));
+    let (reason, stop_reason) = finish(&f);
     Ok(if p.chat {
         json!({
             "id": f.id, "object": "chat.completion", "model": p.model, "token_ids": f.output,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason(&f, &p.params)}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason, "stop_reason": stop_reason}],
             "usage": usage(&f),
         })
     } else {
-        json!({"id": f.id, "model": p.model, "text": text, "token_ids": f.output, "usage": usage(&f)})
+        json!({"id": f.id, "model": p.model, "text": text, "token_ids": f.output, "finish_reason": reason, "stop_reason": stop_reason, "usage": usage(&f)})
     })
 }
 
@@ -288,11 +316,25 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     let mut ok = w.write_all(head.as_bytes()).and_then(|_| w.flush()).is_ok();
     let mut detok = Detok::new();
+    let hold = p.params.stop_strings.iter().map(String::len).max().unwrap_or(0);
+    let (mut full, mut sent) = (String::new(), 0);
     while ok {
         let frame = match rrx.recv() {
-            Ok(Ev::Token(t)) => chunk(p, None, &detok.push(tok, t), Some(t), None),
+            Ok(Ev::Token(t)) => {
+                full += &detok.push(tok, t);
+                let mut upto = full.len().saturating_sub(hold).max(sent);
+                while !full.is_char_boundary(upto) {
+                    upto -= 1;
+                }
+                let delta = full[sent..upto].to_string();
+                sent = upto;
+                chunk(p, None, &delta, Some(t), None)
+            }
             Ok(Ev::Done(Ok(f))) if f.error.is_none() => {
-                let mut c = chunk(p, Some(f.id), "", None, Some(finish_reason(&f, &p.params)));
+                let cut = stop_cut(&f, &full).max(sent);
+                let (reason, stop_reason) = finish(&f);
+                let mut c = chunk(p, Some(f.id), &full[sent..cut], None, Some(reason));
+                c["choices"][0]["stop_reason"] = stop_reason;
                 c["usage"] = usage(&f);
                 let end = format!("data: {c}\n\ndata: [DONE]\n\n");
                 let _ = write_chunk(&mut *w, &end).and_then(|_| write_chunk(&mut *w, ""));
