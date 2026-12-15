@@ -6,10 +6,11 @@ use crate::scheduler::Finished;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use tokenizers::Tokenizer;
 
-struct Job {
+pub struct Job {
     model: String,
     prompt: Vec<u32>,
     params: SamplingParams,
@@ -28,18 +29,33 @@ fn params_from(v: &Value) -> SamplingParams {
     }
 }
 
+pub enum Msg {
+    Job(Job),
+    Query(Box<dyn FnOnce(&Engine) + Send>),
+}
+
 /// Engine loop: block for work when idle, otherwise drain new jobs and step.
-fn engine_loop(mut engine: Engine, rx: Receiver<Job>) {
+fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
     let mut waiters: HashMap<u64, Sender<Result<Finished, String>>> = HashMap::new();
     loop {
-        let mut incoming: Vec<Job> = rx.try_iter().collect();
+        let mut incoming: Vec<Msg> = rx.try_iter().collect();
         if !engine.has_work() && incoming.is_empty() {
             match rx.recv() {
-                Ok(j) => incoming.push(j),
+                Ok(m) => incoming.push(m),
                 Err(_) => return,
             }
         }
-        for j in incoming {
+        let mut jobs = vec![];
+        for m in incoming {
+            match m {
+                Msg::Job(j) => jobs.push(j),
+                Msg::Query(f) => f(&engine),
+            }
+        }
+        if !engine.has_work() && jobs.is_empty() {
+            continue;
+        }
+        for j in jobs {
             match engine.add(&j.model, j.prompt, j.params) {
                 Ok(id) => {
                     waiters.insert(id, j.reply);
@@ -73,7 +89,16 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Job>) {
     }
 }
 
-fn handle(body: &str, tx: &Sender<Job>, toks: &HashMap<String, Tokenizer>) -> Result<Value, (u16, String)> {
+pub fn query<T: Send + 'static>(tx: &Sender<Msg>, f: impl FnOnce(&Engine) -> T + Send + 'static) -> Option<T> {
+    let (rtx, rrx) = channel();
+    tx.send(Msg::Query(Box::new(move |e| {
+        let _ = rtx.send(f(e));
+    })))
+    .ok()?;
+    rrx.recv().ok()
+}
+
+fn handle(body: &str, tx: &Sender<Msg>, toks: &HashMap<String, Tokenizer>) -> Result<Value, (u16, String)> {
     let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
     let model = v["model"].as_str().ok_or((400, "missing model".to_string()))?.to_string();
     let tok = toks.get(&model).ok_or((404, format!("unknown model {model}")))?;
@@ -83,7 +108,7 @@ fn handle(body: &str, tx: &Sender<Job>, toks: &HashMap<String, Tokenizer>) -> Re
         _ => return Err((400, "missing prompt".into())),
     };
     let (rtx, rrx) = channel();
-    tx.send(Job { model: model.clone(), prompt, params: params_from(&v), reply: rtx }).map_err(|_| (503, "engine stopped".to_string()))?;
+    tx.send(Msg::Job(Job { model: model.clone(), prompt, params: params_from(&v), reply: rtx })).map_err(|_| (503, "engine stopped".to_string()))?;
     let f = rrx.recv().map_err(|_| (500, "engine dropped request".to_string()))?.map_err(|e| (400, e))?;
     if let Some(e) = f.error {
         return Err((400, e));
@@ -95,35 +120,59 @@ fn handle(body: &str, tx: &Sender<Job>, toks: &HashMap<String, Tokenizer>) -> Re
     }))
 }
 
-pub fn serve(engine: Engine, addr: &str) -> Result<()> {
+pub struct Server {
+    http: tiny_http::Server,
+    tx: Sender<Msg>,
+    toks: Arc<HashMap<String, Tokenizer>>,
+}
+
+pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
     let mut toks = HashMap::new();
     for e in &engine.entries {
         let t = Tokenizer::from_file(e.path.join("tokenizer.json")).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
         toks.insert(e.name.clone(), t);
     }
-    let toks = std::sync::Arc::new(toks);
-    let (tx, rx) = channel::<Job>();
+    let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (tx, rx) = channel::<Msg>();
     std::thread::spawn(move || engine_loop(engine, rx));
-    let server = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?;
-    eprintln!("listening on http://{addr}");
-    for mut req in server.incoming_requests() {
-        let (tx, toks) = (tx.clone(), toks.clone());
-        std::thread::spawn(move || {
-            let mut body = String::new();
-            let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
-            let (code, out) = match (req.method(), req.url()) {
-                (tiny_http::Method::Post, "/v1/completions") => match handle(&body, &tx, &toks) {
-                    Ok(v) => (200, v),
-                    Err((c, m)) => (c, json!({"error": m})),
-                },
-                (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": toks.keys().collect::<Vec<_>>()})),
-                _ => (404, json!({"error": "not found"})),
-            };
-            let resp = tiny_http::Response::from_string(out.to_string())
-                .with_status_code(code)
-                .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap());
-            let _ = req.respond(resp);
-        });
+    Ok(Server { http, tx, toks: Arc::new(toks) })
+}
+
+fn reply(req: tiny_http::Request, code: u16, out: Value) {
+    let resp = tiny_http::Response::from_string(out.to_string())
+        .with_status_code(code)
+        .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap());
+    let _ = req.respond(resp);
+}
+
+impl Server {
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.http.server_addr().to_ip().expect("tcp listener")
     }
+
+    pub fn run(self) {
+        for mut req in self.http.incoming_requests() {
+            let (tx, toks) = (self.tx.clone(), self.toks.clone());
+            std::thread::spawn(move || {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
+                let (code, out) = match (req.method(), req.url()) {
+                    (tiny_http::Method::Post, "/v1/completions") => match handle(&body, &tx, &toks) {
+                        Ok(v) => (200, v),
+                        Err((c, m)) => (c, json!({"error": m})),
+                    },
+                    (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": toks.keys().collect::<Vec<_>>()})),
+                    _ => (404, json!({"error": "not found"})),
+                };
+                reply(req, code, out);
+            });
+        }
+    }
+}
+
+pub fn serve(engine: Engine, addr: &str) -> Result<()> {
+    let s = bind(engine, addr)?;
+    eprintln!("listening on http://{}", s.addr());
+    s.run();
     Ok(())
 }

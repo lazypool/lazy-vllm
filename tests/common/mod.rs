@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+pub mod http;
+pub mod tiny;
 use candle_core::{DType, Device};
 use lazy_vllm::engine::{Engine, EngineConfig};
 use lazy_vllm::sampler::SamplingParams;
