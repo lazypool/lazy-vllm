@@ -161,6 +161,7 @@ impl Engine {
                 .min();
             let Some((_, v)) = victim else { return Ok(false) };
             self.entries[v].loaded = None;
+            self.entries[v].sched.stats.evictions += 1;
             self.stats.evictions += 1;
         }
         let free = self.cfg.mem_budget - self.loaded_bytes() - wb;
@@ -170,6 +171,7 @@ impl Engine {
         let s = model.spec();
         let kv = KvCache::new(s.n_layers, (n_blocks + 1) * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
         e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + (n_blocks + 1) * block_bytes, last_used: self.clock, graphs: None });
+        e.sched.stats.loads += 1;
         self.stats.loads += 1;
         Ok(true)
     }

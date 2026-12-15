@@ -138,6 +138,18 @@ pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
     Ok(Server { http, tx, toks: Arc::new(toks) })
 }
 
+fn metrics(req: tiny_http::Request, tx: &Sender<Msg>, prom: bool) {
+    let Some(snap) = query(tx, crate::metrics::snapshot) else {
+        return reply(req, 503, json!({"error": "engine stopped"}));
+    };
+    if !prom {
+        return reply(req, 200, crate::metrics::stats_json(&snap));
+    }
+    let resp = tiny_http::Response::from_string(crate::metrics::prometheus(&snap))
+        .with_header("Content-Type: text/plain; version=0.0.4; charset=utf-8".parse::<tiny_http::Header>().unwrap());
+    let _ = req.respond(resp);
+}
+
 fn reply(req: tiny_http::Request, code: u16, out: Value) {
     let resp = tiny_http::Response::from_string(out.to_string())
         .with_status_code(code)
@@ -161,6 +173,8 @@ impl Server {
                         Ok(v) => (200, v),
                         Err((c, m)) => (c, json!({"error": m})),
                     },
+                    (tiny_http::Method::Get, "/metrics") => return metrics(req, &tx, true),
+                    (tiny_http::Method::Get, "/stats") => return metrics(req, &tx, false),
                     (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": toks.keys().collect::<Vec<_>>()})),
                     _ => (404, json!({"error": "not found"})),
                 };

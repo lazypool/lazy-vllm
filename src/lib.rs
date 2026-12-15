@@ -5,6 +5,7 @@ pub mod graph;
 pub mod kernels;
 pub mod kv;
 pub mod layers;
+pub mod metrics;
 pub mod models;
 pub mod sampler;
 pub mod scheduler;

@@ -4,7 +4,9 @@
 use crate::kv::BlockPool;
 use crate::sampler::{SamplingParams, new_rng, sample};
 use rand_chacha::ChaCha8Rng;
+use crate::metrics::Histogram;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 pub struct Request {
     pub id: u64,
@@ -19,12 +21,15 @@ pub struct Request {
     hashes: Vec<u128>,
     pub preemptions: u32,
     pub cached_tokens: usize,
+    pub arrival: Instant,
+    pub scheduled: Option<Instant>,
+    pub first_token: Option<Instant>,
 }
 
 impl Request {
     pub fn new(id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
         let rng = new_rng(params.seed);
-        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0 }
+        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, arrival: Instant::now(), scheduled: None, first_token: None }
     }
     pub fn output(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
@@ -43,6 +48,21 @@ pub struct Finished {
     pub prompt_len: usize,
     pub cached_tokens: usize,
     pub preemptions: u32,
+    pub times: Times,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    pub arrival: Instant,
+    pub scheduled: Option<Instant>,
+    pub first_token: Option<Instant>,
+    pub finished: Instant,
+}
+
+impl Times {
+    fn of(r: &Request, now: Instant) -> Self {
+        Self { arrival: r.arrival, scheduled: r.scheduled, first_token: r.first_token, finished: now }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +79,15 @@ pub struct SchedStats {
     pub preemptions: u64,
     pub steps: u64,
     pub computed_tokens: u64,
+    pub generated_tokens: u64,
+    pub cached_tokens: u64,
+    pub admitted: u64,
+    pub finished: u64,
+    pub loads: u64,
+    pub evictions: u64,
+    pub queue_time: Histogram,
+    pub ttft: Histogram,
+    pub e2e: Histogram,
 }
 
 pub struct Scheduler {
@@ -149,6 +178,7 @@ impl Scheduler {
                     prompt_len: r.prompt_len,
                     cached_tokens: 0,
                     preemptions: r.preemptions,
+                    times: Times::of(&r, std::time::Instant::now()),
                 });
                 continue;
             }
@@ -179,6 +209,13 @@ impl Scheduler {
                 r.blocks.push(pool.alloc().unwrap());
             }
             r.cached_tokens = r.cached_tokens.max(r.num_computed);
+            self.stats.admitted += 1;
+            self.stats.cached_tokens += r.num_computed as u64;
+            if r.scheduled.is_none() {
+                let now = Instant::now();
+                r.scheduled = Some(now);
+                self.stats.queue_time.observe(now - r.arrival);
+            }
             self.running.push(r);
             plan.push((self.running.len() - 1, q));
             budget -= q;
@@ -222,6 +259,12 @@ impl Scheduler {
                 };
                 k += 1;
                 r.tokens.push(tok);
+                self.stats.generated_tokens += 1;
+                if r.first_token.is_none() {
+                    let now = Instant::now();
+                    r.first_token = Some(now);
+                    self.stats.ttft.observe(now - r.arrival);
+                }
                 let n_out = r.tokens.len() - r.prompt_len;
                 if n_out >= r.params.max_new_tokens || (!r.params.ignore_eos && eos.contains(&tok)) || r.tokens.len() >= max_pos {
                     done.push(idx);
@@ -229,12 +272,15 @@ impl Scheduler {
             }
         }
         done.sort_unstable();
+        let now = Instant::now();
         done.iter()
             .rev()
             .map(|&i| {
                 let mut r = self.running.remove(i);
                 release_all(pool, &mut r.blocks);
-                Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions }
+                self.stats.finished += 1;
+                self.stats.e2e.observe(now - r.arrival);
+                Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, times: Times::of(&r, now) }
             })
             .collect()
     }
