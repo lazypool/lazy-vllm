@@ -4,8 +4,10 @@
 use crate::kv::BlockPool;
 use crate::sampler::{SamplingParams, new_rng, sample};
 use rand_chacha::ChaCha8Rng;
+use crate::metrics::Histogram;
 use std::collections::VecDeque;
 use tokenizers::Tokenizer;
+use std::time::Instant;
 
 pub struct Request {
     pub id: u64,
@@ -22,12 +24,15 @@ pub struct Request {
     pub cached_tokens: usize,
     pub cancelled: bool,
     stop_scan: usize,
+    pub arrival: Instant,
+    pub scheduled: Option<Instant>,
+    pub first_token: Option<Instant>,
 }
 
 impl Request {
     pub fn new(id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
         let rng = new_rng(params.seed);
-        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, cancelled: false, stop_scan: 0 }
+        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, cancelled: false, stop_scan: 0, arrival: Instant::now(), scheduled: None, first_token: None }
     }
     pub fn output(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
@@ -77,11 +82,12 @@ pub struct Finished {
     pub cached_tokens: usize,
     pub preemptions: u32,
     pub finish_reason: Option<FinishReason>,
+    pub times: Times,
 }
 
 impl Finished {
     fn of(r: &Request, error: Option<String>, finish_reason: Option<FinishReason>) -> Self {
-        Finished { id: r.id, output: r.output().to_vec(), error, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, finish_reason }
+        Finished { id: r.id, output: r.output().to_vec(), error, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, finish_reason, times: Times::of(r, Instant::now()) }
     }
 }
 
@@ -89,6 +95,20 @@ impl Finished {
 pub enum StepEvent {
     Token { id: u64, token: u32 },
     Finished(Finished),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    pub arrival: Instant,
+    pub scheduled: Option<Instant>,
+    pub first_token: Option<Instant>,
+    pub finished: Instant,
+}
+
+impl Times {
+    fn of(r: &Request, now: Instant) -> Self {
+        Self { arrival: r.arrival, scheduled: r.scheduled, first_token: r.first_token, finished: now }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +125,15 @@ pub struct SchedStats {
     pub preemptions: u64,
     pub steps: u64,
     pub computed_tokens: u64,
+    pub generated_tokens: u64,
+    pub cached_tokens: u64,
+    pub admitted: u64,
+    pub finished: u64,
+    pub loads: u64,
+    pub evictions: u64,
+    pub queue_time: Histogram,
+    pub ttft: Histogram,
+    pub e2e: Histogram,
 }
 
 pub struct Scheduler {
@@ -246,6 +275,13 @@ impl Scheduler {
                 r.blocks.push(pool.alloc().unwrap());
             }
             r.cached_tokens = r.cached_tokens.max(r.num_computed);
+            self.stats.admitted += 1;
+            self.stats.cached_tokens += r.num_computed as u64;
+            if r.scheduled.is_none() {
+                let now = Instant::now();
+                r.scheduled = Some(now);
+                self.stats.queue_time.observe(now - r.arrival);
+            }
             self.running.push(r);
             plan.push((self.running.len() - 1, q));
             budget -= q;
@@ -291,6 +327,12 @@ impl Scheduler {
                 k += 1;
                 r.tokens.push(tok);
                 events.push(StepEvent::Token { id: r.id, token: tok });
+                self.stats.generated_tokens += 1;
+                if r.first_token.is_none() {
+                    let now = Instant::now();
+                    r.first_token = Some(now);
+                    self.stats.ttft.observe(now - r.arrival);
+                }
                 let n_out = r.tokens.len() - r.prompt_len;
                 let stop = match detok {
                     Some(t) if !r.params.stop_strings.is_empty() => r.match_stop(t),
@@ -314,7 +356,10 @@ impl Scheduler {
         events.extend(done.into_iter().rev().map(|(i, why)| {
             let mut r = self.running.remove(i);
             release_all(pool, &mut r.blocks);
-            StepEvent::Finished(Finished::of(&r, None, Some(why)))
+            let f = Finished::of(&r, None, Some(why));
+            self.stats.finished += 1;
+            self.stats.e2e.observe(f.times.finished - r.arrival);
+            StepEvent::Finished(f)
         }));
         events
     }

@@ -109,3 +109,29 @@ fn http_queue_full_health_and_models() {
     assert!(v["loaded_bytes"].as_u64().unwrap() > 0);
     assert_eq!(v["models"][0]["loaded"], true);
 }
+
+#[test]
+fn stream_disconnect_cancels_the_request() {
+    use std::io::Read;
+    let dir = tiny::llama("disconnect", None);
+    let mut e = engine(DType::F32, |_| {});
+    e.register("t", &dir).unwrap();
+    let addr = http::start(e);
+    let mut c = http::send(addr, "POST", "/v1/completions", r#"{"model":"t","prompt":"the cat","max_tokens":480,"ignore_eos":true,"stream":true}"#);
+    let mut buf = [0u8; 256];
+    assert!(c.read(&mut buf).unwrap() > 0);
+    drop(c);
+    let t0 = std::time::Instant::now();
+    let stats = loop {
+        let (_, v) = http::json(addr, "GET", "/stats", "");
+        if v["total"]["num_requests_running"] == 0 && v["total"]["num_requests_waiting"] == 0 {
+            break v;
+        }
+        assert!(t0.elapsed().as_secs() < 30, "request still running after disconnect: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let generated = stats["models"]["t"]["generated_tokens_total"].as_u64().unwrap();
+    assert!(generated < 480, "disconnect did not cancel: {generated} tokens generated");
+    assert_eq!(stats["models"]["t"]["requests_finished_total"], 0);
+    assert_eq!(stats["models"]["t"]["kv_blocks_used"], 0);
+}
