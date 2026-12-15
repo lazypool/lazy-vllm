@@ -31,6 +31,7 @@ pub struct EngineConfig {
     /// Replay pure-decode steps from captured CUDA graphs (nano-vllm style).
     /// Kept after an A/B test (decode step 0.654x Llama-3.2-1B, 0.450x Gemma3).
     pub cuda_graph: bool,
+    pub max_waiting: usize,
 }
 
 impl EngineConfig {
@@ -48,6 +49,7 @@ impl EngineConfig {
             prefix_caching: true,
             gpu_argmax: true,
             cuda_graph: true,
+            max_waiting: 256,
         }
     }
 }
@@ -71,6 +73,20 @@ pub struct Entry {
     pub sched: Scheduler,
     pub loaded: Option<Loaded>,
 }
+
+#[derive(Debug, Clone)]
+pub struct QueueFull {
+    pub model: String,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "queue for model {} is full ({} waiting)", self.model, self.limit)
+    }
+}
+
+impl std::error::Error for QueueFull {}
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EngineStats {
@@ -121,14 +137,29 @@ impl Engine {
         if prompt.is_empty() || params.max_new_tokens == 0 {
             bail!("empty prompt or max_new_tokens == 0");
         }
+        if self.entries[idx].sched.waiting.len() >= self.cfg.max_waiting {
+            return Err(QueueFull { model: model.to_string(), limit: self.cfg.max_waiting }.into());
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.entries[idx].sched.waiting.push_back(Request::new(id, prompt, params));
         Ok(id)
     }
 
+    pub fn cancel(&mut self, id: u64) -> bool {
+        self.entries.iter_mut().any(|e| e.sched.cancel(id))
+    }
+
     pub fn has_work(&self) -> bool {
-        self.entries.iter().any(|e| e.sched.has_work())
+        self.entries.iter().any(|e| e.sched.has_work() || !e.sched.aborted.is_empty())
+    }
+
+    pub fn num_waiting(&self) -> usize {
+        self.entries.iter().map(|e| e.sched.waiting.len()).sum()
+    }
+
+    pub fn num_running(&self) -> usize {
+        self.entries.iter().map(|e| e.sched.running.len()).sum()
     }
 
     pub fn loaded_bytes(&self) -> usize {
@@ -176,6 +207,7 @@ impl Engine {
 
     /// Run one engine step for one model. Returns requests that finished.
     pub fn step(&mut self) -> Result<Vec<Finished>> {
+        let mut out: Vec<Finished> = self.entries.iter_mut().flat_map(|e| e.sched.aborted.drain(..)).collect();
         let n = self.entries.len();
         for k in 0..n {
             let idx = (self.rr + k) % n;
@@ -190,12 +222,13 @@ impl Engine {
                 self.want_load = None;
             }
             self.rr = idx + 1;
-            return self.step_model(idx);
+            out.extend(self.step_model(idx)?);
+            return Ok(out);
         }
-        if self.has_work() {
+        if self.entries.iter().any(|e| e.sched.has_work()) {
             bail!("no model with pending work can be loaded within the memory budget");
         }
-        Ok(vec![])
+        Ok(out)
     }
 
     fn step_model(&mut self, idx: usize) -> Result<Vec<Finished>> {
