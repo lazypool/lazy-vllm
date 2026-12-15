@@ -70,6 +70,7 @@ pub struct Entry {
     pub overrides: serde_json::Value,
     pub sched: Scheduler,
     pub loaded: Option<Loaded>,
+    pub tokenizer: Option<tokenizers::Tokenizer>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -108,7 +109,7 @@ impl Engine {
             bail!("model {name} ({weight_bytes} B) exceeds the memory budget");
         }
         let sc = SchedConfig { block_size: self.cfg.block_size, max_batch_tokens: self.cfg.max_batch_tokens, max_seqs: self.cfg.max_seqs, prefix_caching: self.cfg.prefix_caching };
-        self.entries.push(Entry { name: name.into(), path, weight_bytes, overrides, sched: Scheduler::new(sc), loaded: None });
+        self.entries.push(Entry { name: name.into(), path, weight_bytes, overrides, sched: Scheduler::new(sc), loaded: None, tokenizer: None });
         Ok(())
     }
 
@@ -120,6 +121,11 @@ impl Engine {
         let idx = self.entry_idx(model)?;
         if prompt.is_empty() || params.max_new_tokens == 0 {
             bail!("empty prompt or max_new_tokens == 0");
+        }
+        if !params.stop_strings.is_empty() && self.entries[idx].tokenizer.is_none() {
+            let p = self.entries[idx].path.join("tokenizer.json");
+            let t = tokenizers::Tokenizer::from_file(&p).map_err(|e| anyhow::anyhow!("stop strings need {}: {e}", p.display()))?;
+            self.entries[idx].tokenizer = Some(t);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -248,7 +254,7 @@ impl Engine {
                 StepOut::Logits(out.to_vec2::<f32>()?)
             }
         };
-        done.extend(e.sched.commit(&plan, &logits, &mut l.pool, &spec.eos, spec.max_pos));
+        done.extend(e.sched.commit(&plan, &logits, &mut l.pool, &spec.eos, spec.max_pos, e.tokenizer.as_ref()));
         Ok(done)
     }
 

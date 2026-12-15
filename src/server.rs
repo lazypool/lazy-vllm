@@ -2,7 +2,7 @@
 //! HTTP handler threads forward jobs to a single engine thread over a channel.
 use crate::engine::Engine;
 use crate::sampler::SamplingParams;
-use crate::scheduler::Finished;
+use crate::scheduler::{FinishReason, Finished};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -26,6 +26,19 @@ fn params_from(v: &Value) -> SamplingParams {
         top_p: v["top_p"].as_f64().map_or(d.top_p, |x| x as f32),
         seed: v["seed"].as_u64().unwrap_or(d.seed),
         ignore_eos: v["ignore_eos"].as_bool().unwrap_or(false),
+        repeat_penalty: v["repetition_penalty"].as_f64().or(v["repeat_penalty"].as_f64()).map_or(d.repeat_penalty, |x| x as f32),
+        frequency_penalty: v["frequency_penalty"].as_f64().map_or(d.frequency_penalty, |x| x as f32),
+        presence_penalty: v["presence_penalty"].as_f64().map_or(d.presence_penalty, |x| x as f32),
+        min_p: v["min_p"].as_f64().map_or(d.min_p, |x| x as f32),
+        logit_bias: v["logit_bias"]
+            .as_object()
+            .map(|o| o.iter().filter_map(|(k, b)| Some((k.parse().ok()?, b.as_f64()? as f32))).collect())
+            .unwrap_or_default(),
+        stop_strings: match &v["stop"] {
+            Value::String(x) => vec![x.clone()],
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            _ => d.stop_strings,
+        },
     }
 }
 
@@ -113,9 +126,19 @@ fn handle(body: &str, tx: &Sender<Msg>, toks: &HashMap<String, Tokenizer>) -> Re
     if let Some(e) = f.error {
         return Err((400, e));
     }
-    let text = tok.decode(&f.output, true).unwrap_or_default();
+    let mut text = tok.decode(&f.output, true).unwrap_or_default();
+    let stop = match &f.finish_reason {
+        Some(FinishReason::Stop(s)) => {
+            if let Some(i) = text.find(s.as_str()) {
+                text.truncate(i);
+            }
+            Some(s.clone())
+        }
+        _ => None,
+    };
     Ok(json!({
         "id": f.id, "model": model, "text": text, "token_ids": f.output,
+        "finish_reason": f.finish_reason.as_ref().map(FinishReason::as_str), "stop_string": stop,
         "usage": {"prompt_tokens": f.prompt_len, "completion_tokens": f.output.len(), "cached_tokens": f.cached_tokens},
     }))
 }

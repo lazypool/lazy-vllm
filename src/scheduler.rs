@@ -5,6 +5,7 @@ use crate::kv::BlockPool;
 use crate::sampler::{SamplingParams, new_rng, sample};
 use rand_chacha::ChaCha8Rng;
 use std::collections::VecDeque;
+use tokenizers::Tokenizer;
 
 pub struct Request {
     pub id: u64,
@@ -19,12 +20,13 @@ pub struct Request {
     hashes: Vec<u128>,
     pub preemptions: u32,
     pub cached_tokens: usize,
+    stop_scan: usize,
 }
 
 impl Request {
     pub fn new(id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
         let rng = new_rng(params.seed);
-        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0 }
+        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, stop_scan: 0 }
     }
     pub fn output(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
@@ -32,6 +34,34 @@ impl Request {
     /// Max KV slots this request can ever occupy (the last sampled token is never computed).
     fn max_kv_tokens(&self) -> usize {
         self.prompt_len + self.params.max_new_tokens - 1
+    }
+    fn match_stop(&mut self, tok: &Tokenizer) -> Option<String> {
+        let text = tok.decode(self.output(), true).ok()?;
+        let longest = self.params.stop_strings.iter().map(String::len).max()?;
+        let mut from = self.stop_scan.saturating_sub(longest.saturating_sub(1)).min(text.len());
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+        self.stop_scan = text.len();
+        let tail = &text[from..];
+        self.params.stop_strings.iter().filter(|s| !s.is_empty()).filter_map(|s| tail.find(s.as_str()).map(|i| (i, s))).min_by_key(|x| x.0).map(|x| x.1.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinishReason {
+    Eos,
+    Length,
+    Stop(String),
+}
+
+impl FinishReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FinishReason::Eos => "eos",
+            FinishReason::Length => "length",
+            FinishReason::Stop(_) => "stop_string",
+        }
     }
 }
 
@@ -43,6 +73,7 @@ pub struct Finished {
     pub prompt_len: usize,
     pub cached_tokens: usize,
     pub preemptions: u32,
+    pub finish_reason: Option<FinishReason>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +180,7 @@ impl Scheduler {
                     prompt_len: r.prompt_len,
                     cached_tokens: 0,
                     preemptions: r.preemptions,
+                    finish_reason: None,
                 });
                 continue;
             }
@@ -198,7 +230,7 @@ impl Scheduler {
     }
 
     /// Apply a finished step. `out` holds one entry per plan entry that needed logits, in plan order.
-    pub fn commit(&mut self, plan: &Plan, out: &StepOut, pool: &mut BlockPool, eos: &[u32], max_pos: usize) -> Vec<Finished> {
+    pub fn commit(&mut self, plan: &Plan, out: &StepOut, pool: &mut BlockPool, eos: &[u32], max_pos: usize, detok: Option<&Tokenizer>) -> Vec<Finished> {
         let bs = self.cfg.block_size;
         let mut k = 0;
         let mut done = Vec::new();
@@ -217,24 +249,37 @@ impl Scheduler {
             }
             if r.num_computed == r.tokens.len() {
                 let tok = match out {
-                    StepOut::Logits(rows) => sample(&rows[k], &r.params, &mut r.rng),
+                    StepOut::Logits(rows) => sample(&rows[k], &r.params, &mut r.rng, &r.tokens[..r.prompt_len], &r.tokens[r.prompt_len..]),
                     StepOut::Tokens(t) => t[k],
                 };
                 k += 1;
                 r.tokens.push(tok);
                 let n_out = r.tokens.len() - r.prompt_len;
-                if n_out >= r.params.max_new_tokens || (!r.params.ignore_eos && eos.contains(&tok)) || r.tokens.len() >= max_pos {
-                    done.push(idx);
+                let stop = match detok {
+                    Some(t) if !r.params.stop_strings.is_empty() => r.match_stop(t),
+                    _ => None,
+                };
+                let reason = if let Some(s) = stop {
+                    Some(FinishReason::Stop(s))
+                } else if !r.params.ignore_eos && eos.contains(&tok) {
+                    Some(FinishReason::Eos)
+                } else if n_out >= r.params.max_new_tokens || r.tokens.len() >= max_pos {
+                    Some(FinishReason::Length)
+                } else {
+                    None
+                };
+                if let Some(why) = reason {
+                    done.push((idx, why));
                 }
             }
         }
-        done.sort_unstable();
-        done.iter()
+        done.sort_unstable_by_key(|x| x.0);
+        done.into_iter()
             .rev()
-            .map(|&i| {
+            .map(|(i, why)| {
                 let mut r = self.running.remove(i);
                 release_all(pool, &mut r.blocks);
-                Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions }
+                Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, finish_reason: Some(why) }
             })
             .collect()
     }
