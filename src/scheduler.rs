@@ -19,12 +19,13 @@ pub struct Request {
     hashes: Vec<u128>,
     pub preemptions: u32,
     pub cached_tokens: usize,
+    pub cancelled: bool,
 }
 
 impl Request {
     pub fn new(id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
         let rng = new_rng(params.seed);
-        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0 }
+        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, cancelled: false }
     }
     pub fn output(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
@@ -43,6 +44,13 @@ pub struct Finished {
     pub prompt_len: usize,
     pub cached_tokens: usize,
     pub preemptions: u32,
+    pub cancelled: bool,
+}
+
+impl Finished {
+    fn of(r: &Request, error: Option<String>) -> Self {
+        Finished { id: r.id, output: r.output().to_vec(), error, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, cancelled: r.cancelled }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +80,7 @@ pub struct Scheduler {
     pub waiting: VecDeque<Request>,
     pub running: Vec<Request>,
     pub stats: SchedStats,
+    pub aborted: Vec<Finished>,
 }
 
 /// Model output for the rows that needed logits: full logits (CPU sampling) or
@@ -94,10 +103,26 @@ fn release_all(pool: &mut BlockPool, blocks: &mut Vec<u32>) {
 
 impl Scheduler {
     pub fn new(cfg: SchedConfig) -> Self {
-        Self { cfg, waiting: VecDeque::new(), running: Vec::new(), stats: SchedStats::default() }
+        Self { cfg, waiting: VecDeque::new(), running: Vec::new(), stats: SchedStats::default(), aborted: Vec::new() }
     }
     pub fn has_work(&self) -> bool {
         !self.waiting.is_empty() || !self.running.is_empty()
+    }
+
+    pub fn cancel(&mut self, id: u64) -> bool {
+        if let Some(i) = self.waiting.iter().position(|r| r.id == id) {
+            let mut r = self.waiting.remove(i).unwrap();
+            r.cancelled = true;
+            self.aborted.push(Finished::of(&r, None));
+            return true;
+        }
+        match self.running.iter_mut().find(|r| r.id == id) {
+            Some(r) => {
+                r.cancelled = true;
+                true
+            }
+            None => false,
+        }
     }
 
     fn preempt(&mut self, idx: usize, pool: &mut BlockPool) {
@@ -116,6 +141,17 @@ impl Scheduler {
 
     /// Decide this step's work. Returns the plan and requests rejected outright.
     pub fn schedule(&mut self, pool: &mut BlockPool, admit: bool) -> (Plan, Vec<Finished>) {
+        let mut rejected = Vec::new();
+        let mut j = 0;
+        while j < self.running.len() {
+            if self.running[j].cancelled {
+                let mut r = self.running.remove(j);
+                release_all(pool, &mut r.blocks);
+                rejected.push(Finished::of(&r, None));
+            } else {
+                j += 1;
+            }
+        }
         let bs = self.cfg.block_size;
         let mut budget = self.cfg.max_batch_tokens;
         let mut plan = Plan::new();
@@ -143,19 +179,12 @@ impl Scheduler {
             budget -= q;
             i += 1;
         }
-        let mut rejected = Vec::new();
         while admit && !preempted && budget > 0 && self.running.len() < self.cfg.max_seqs {
             let Some(r) = self.waiting.front() else { break };
             if self.blocks_for(r.max_kv_tokens()) > pool.num_blocks() {
                 let r = self.waiting.pop_front().unwrap();
-                rejected.push(Finished {
-                    id: r.id,
-                    output: vec![],
-                    error: Some(format!("request needs {} KV blocks, pool has {}", self.blocks_for(r.max_kv_tokens()), pool.num_blocks())),
-                    prompt_len: r.prompt_len,
-                    cached_tokens: 0,
-                    preemptions: r.preemptions,
-                });
+                let need = self.blocks_for(r.max_kv_tokens());
+                rejected.push(Finished { output: vec![], cached_tokens: 0, ..Finished::of(&r, Some(format!("request needs {need} KV blocks, pool has {}", pool.num_blocks()))) });
                 continue;
             }
             let mut r = self.waiting.pop_front().unwrap();
@@ -240,7 +269,7 @@ impl Scheduler {
         events.extend(done.iter().rev().map(|&i| {
             let mut r = self.running.remove(i);
             release_all(pool, &mut r.blocks);
-            StepEvent::Finished(Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions })
+            StepEvent::Finished(Finished::of(&r, None))
         }));
         events
     }

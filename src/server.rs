@@ -1,7 +1,7 @@
 //! Minimal HTTP front end: /v1/completions and /v1/chat/completions, optionally
 //! SSE-streamed. Handler threads forward jobs to one engine thread over a channel.
 use crate::chat::{self, ChatTemplate};
-use crate::engine::Engine;
+use crate::engine::{Engine, QueueFull};
 use crate::sampler::SamplingParams;
 use crate::scheduler::{Finished, StepEvent};
 use anyhow::Result;
@@ -15,7 +15,7 @@ use tokenizers::Tokenizer;
 
 pub enum Ev {
     Token(u32),
-    Done(Result<Finished, String>),
+    Done(Result<Finished, (u16, String)>),
 }
 
 pub struct Job {
@@ -70,11 +70,18 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
                     waiters.insert(id, (j.reply, j.abort));
                 }
                 Err(e) => {
-                    let _ = j.reply.send(Ev::Done(Err(e.to_string())));
+                    let code = if e.is::<QueueFull>() { 503 } else { 400 };
+                    let _ = j.reply.send(Ev::Done(Err((code, e.to_string()))));
                 }
             }
         }
-        waiters.retain(|_, (_, a)| !a.load(Ordering::Relaxed));
+        waiters.retain(|&id, (_, a)| {
+            if a.load(Ordering::Relaxed) {
+                engine.cancel(id);
+                return false;
+            }
+            true
+        });
         match engine.step_events() {
             Ok(events) => {
                 for ev in events {
@@ -97,7 +104,7 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
             Err(e) => {
                 eprintln!("engine step failed: {e:#}");
                 for (_, (w, _)) in waiters.drain() {
-                    let _ = w.send(Ev::Done(Err(format!("engine error: {e}"))));
+                    let _ = w.send(Ev::Done(Err((500, format!("engine error: {e}")))));
                 }
                 // Drop queued work so one bad state cannot wedge the server.
                 for ent in &mut engine.entries {
@@ -150,10 +157,44 @@ fn prepare(body: &str, models: &HashMap<String, Model>, chat: bool) -> Result<Pr
     Ok(Prepared { model, prompt, params: params_from(&v), stream: v["stream"].as_bool().unwrap_or(false), chat })
 }
 
-fn submit(p: &Prepared, tx: &Sender<Msg>) -> Result<(Receiver<Ev>, Arc<AtomicBool>), (u16, String)> {
+pub struct AbortOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn health(tx: &Sender<Msg>) -> (u16, Value) {
     let (rtx, rrx) = channel();
-    let abort = Arc::new(AtomicBool::new(false));
-    let job = Job { model: p.model.clone(), prompt: p.prompt.clone(), params: p.params.clone(), reply: rtx, abort: abort.clone() };
+    let probe = Msg::Query(Box::new(move |e: &Engine| {
+        let dev = &e.cfg.device;
+        let gpu_ok = candle_core::Tensor::zeros(1, candle_core::DType::F32, dev).and_then(|t| t.to_vec1::<f32>()).is_ok();
+        let models: Vec<Value> = e
+            .entries
+            .iter()
+            .map(|x| json!({"id": x.name, "loaded": x.loaded.is_some(), "num_waiting": x.sched.waiting.len(), "num_running": x.sched.running.len()}))
+            .collect();
+        let _ = rtx.send(json!({
+            "status": if gpu_ok { "ok" } else { "degraded" },
+            "num_waiting": e.num_waiting(), "num_running": e.num_running(), "loaded_bytes": e.loaded_bytes(),
+            "max_waiting": e.cfg.max_waiting, "device": format!("{dev:?}"), "gpu_ok": gpu_ok, "models": models,
+        }));
+    }));
+    if tx.send(probe).is_err() {
+        return (503, json!({"status": "engine stopped"}));
+    }
+    match rrx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(v) if v["gpu_ok"] == true => (200, v),
+        Ok(v) => (503, v),
+        Err(_) => (503, json!({"status": "engine busy"})),
+    }
+}
+
+fn submit(p: &Prepared, tx: &Sender<Msg>) -> Result<(Receiver<Ev>, AbortOnDrop), (u16, String)> {
+    let (rtx, rrx) = channel();
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let job = Job { model: p.model.clone(), prompt: p.prompt.clone(), params: p.params.clone(), reply: rtx, abort: abort.0.clone() };
     tx.send(Msg::Job(job)).map_err(|_| (503, "engine stopped".to_string()))?;
     Ok((rrx, abort))
 }
@@ -163,7 +204,7 @@ fn wait(rrx: &Receiver<Ev>) -> Result<Finished, (u16, String)> {
         match rrx.recv() {
             Ok(Ev::Token(_)) => {}
             Ok(Ev::Done(r)) => {
-                let f = r.map_err(|e| (400, e))?;
+                let f = r?;
                 return match f.error {
                     Some(e) => Err((400, e)),
                     None => Ok(f),
@@ -258,7 +299,7 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
                 return;
             }
             Ok(Ev::Done(Ok(f))) => json!({"error": f.error}),
-            Ok(Ev::Done(Err(e))) => json!({"error": e}),
+            Ok(Ev::Done(Err((_, e)))) => json!({"error": e}),
             Err(_) => json!({"error": "engine dropped request"}),
         };
         let done = frame.get("error").is_some();
@@ -268,7 +309,7 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
             return;
         }
     }
-    abort.store(true, Ordering::Relaxed);
+    abort.0.store(true, Ordering::Relaxed);
 }
 
 fn completions(req: tiny_http::Request, body: &str, tx: &Sender<Msg>, models: &HashMap<String, Model>, chat: bool) {
@@ -290,6 +331,7 @@ pub struct Server {
     http: tiny_http::Server,
     tx: Sender<Msg>,
     models: Arc<HashMap<String, Model>>,
+    model_list: Arc<Value>,
 }
 
 pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
@@ -298,10 +340,19 @@ pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
         let tok = Tokenizer::from_file(e.path.join("tokenizer.json")).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
         models.insert(e.name.clone(), Model { tok, chat: ChatTemplate::load(&e.path) });
     }
+    let model_list: Vec<Value> = engine
+        .entries
+        .iter()
+        .map(|e| {
+            let max_len = crate::models::peek_spec(&e.path, &e.overrides).map(|s| s.max_pos).ok();
+            json!({"id": e.name, "object": "model", "owned_by": "lazy-vllm", "max_model_len": max_len})
+        })
+        .collect();
+    let model_list = Arc::new(json!({"object": "list", "data": model_list}));
     let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?;
     let (tx, rx) = channel::<Msg>();
     std::thread::spawn(move || engine_loop(engine, rx));
-    Ok(Server { http, tx, models: Arc::new(models) })
+    Ok(Server { http, tx, models: Arc::new(models), model_list })
 }
 
 fn reply(req: tiny_http::Request, code: u16, out: Value) {
@@ -318,14 +369,15 @@ impl Server {
 
     pub fn run(self) {
         for mut req in self.http.incoming_requests() {
-            let (tx, models) = (self.tx.clone(), self.models.clone());
+            let (tx, models, model_list) = (self.tx.clone(), self.models.clone(), self.model_list.clone());
             std::thread::spawn(move || {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
                 let (code, out) = match (req.method(), req.url()) {
                     (tiny_http::Method::Post, "/v1/completions") => return completions(req, &body, &tx, &models, false),
                     (tiny_http::Method::Post, "/v1/chat/completions") => return completions(req, &body, &tx, &models, true),
-                    (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": models.keys().collect::<Vec<_>>()})),
+                    (tiny_http::Method::Get, "/v1/models") => (200, (*model_list).clone()),
+                    (tiny_http::Method::Get, "/health") => health(&tx),
                     _ => (404, json!({"error": "not found"})),
                 };
                 reply(req, code, out);
