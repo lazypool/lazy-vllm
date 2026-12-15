@@ -1,20 +1,29 @@
-//! Minimal HTTP front end: POST /v1/completions with a `model` field.
-//! HTTP handler threads forward jobs to a single engine thread over a channel.
+//! Minimal HTTP front end: /v1/completions and /v1/chat/completions, optionally
+//! SSE-streamed. Handler threads forward jobs to one engine thread over a channel.
+use crate::chat::{self, ChatTemplate};
 use crate::engine::Engine;
 use crate::sampler::SamplingParams;
-use crate::scheduler::Finished;
+use crate::scheduler::{Finished, StepEvent};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use tokenizers::Tokenizer;
+
+pub enum Ev {
+    Token(u32),
+    Done(Result<Finished, String>),
+}
 
 pub struct Job {
     model: String,
     prompt: Vec<u32>,
     params: SamplingParams,
-    reply: Sender<Result<Finished, String>>,
+    reply: Sender<Ev>,
+    abort: Arc<AtomicBool>,
 }
 
 fn params_from(v: &Value) -> SamplingParams {
@@ -36,7 +45,7 @@ pub enum Msg {
 
 /// Engine loop: block for work when idle, otherwise drain new jobs and step.
 fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
-    let mut waiters: HashMap<u64, Sender<Result<Finished, String>>> = HashMap::new();
+    let mut waiters: HashMap<u64, (Sender<Ev>, Arc<AtomicBool>)> = HashMap::new();
     loop {
         let mut incoming: Vec<Msg> = rx.try_iter().collect();
         if !engine.has_work() && incoming.is_empty() {
@@ -58,25 +67,37 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
         for j in jobs {
             match engine.add(&j.model, j.prompt, j.params) {
                 Ok(id) => {
-                    waiters.insert(id, j.reply);
+                    waiters.insert(id, (j.reply, j.abort));
                 }
                 Err(e) => {
-                    let _ = j.reply.send(Err(e.to_string()));
+                    let _ = j.reply.send(Ev::Done(Err(e.to_string())));
                 }
             }
         }
-        match engine.step() {
-            Ok(done) => {
-                for f in done {
-                    if let Some(w) = waiters.remove(&f.id) {
-                        let _ = w.send(Ok(f));
+        waiters.retain(|_, (_, a)| !a.load(Ordering::Relaxed));
+        match engine.step_events() {
+            Ok(events) => {
+                for ev in events {
+                    match ev {
+                        StepEvent::Token { id, token } => {
+                            if let Some((w, _)) = waiters.get(&id)
+                                && w.send(Ev::Token(token)).is_err()
+                            {
+                                waiters.remove(&id);
+                            }
+                        }
+                        StepEvent::Finished(f) => {
+                            if let Some((w, _)) = waiters.remove(&f.id) {
+                                let _ = w.send(Ev::Done(Ok(f)));
+                            }
+                        }
                     }
                 }
             }
             Err(e) => {
                 eprintln!("engine step failed: {e:#}");
-                for (_, w) in waiters.drain() {
-                    let _ = w.send(Err(format!("engine error: {e}")));
+                for (_, (w, _)) in waiters.drain() {
+                    let _ = w.send(Ev::Done(Err(format!("engine error: {e}"))));
                 }
                 // Drop queued work so one bad state cannot wedge the server.
                 for ent in &mut engine.entries {
@@ -98,44 +119,189 @@ pub fn query<T: Send + 'static>(tx: &Sender<Msg>, f: impl FnOnce(&Engine) -> T +
     rrx.recv().ok()
 }
 
-fn handle(body: &str, tx: &Sender<Msg>, toks: &HashMap<String, Tokenizer>) -> Result<Value, (u16, String)> {
+struct Model {
+    tok: Tokenizer,
+    chat: ChatTemplate,
+}
+
+struct Prepared {
+    model: String,
+    prompt: Vec<u32>,
+    params: SamplingParams,
+    stream: bool,
+    chat: bool,
+}
+
+fn prepare(body: &str, models: &HashMap<String, Model>, chat: bool) -> Result<Prepared, (u16, String)> {
     let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
     let model = v["model"].as_str().ok_or((400, "missing model".to_string()))?.to_string();
-    let tok = toks.get(&model).ok_or((404, format!("unknown model {model}")))?;
-    let prompt: Vec<u32> = match (&v["prompt_ids"], v["prompt"].as_str()) {
-        (Value::Array(a), _) => a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect(),
-        (_, Some(s)) => tok.encode(s, true).map_err(|e| (400, e.to_string()))?.get_ids().to_vec(),
-        _ => return Err((400, "missing prompt".into())),
+    let m = models.get(&model).ok_or((404, format!("unknown model {model}")))?;
+    let prompt: Vec<u32> = if chat {
+        let msgs = chat::messages(&v["messages"]).map_err(|e| (400, e.to_string()))?;
+        let text = m.chat.render(&msgs).map_err(|e| (400, e.to_string()))?;
+        m.tok.encode(text, false).map_err(|e| (400, e.to_string()))?.get_ids().to_vec()
+    } else {
+        match (&v["prompt_ids"], v["prompt"].as_str()) {
+            (Value::Array(a), _) => a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect(),
+            (_, Some(s)) => m.tok.encode(s, true).map_err(|e| (400, e.to_string()))?.get_ids().to_vec(),
+            _ => return Err((400, "missing prompt".into())),
+        }
     };
+    Ok(Prepared { model, prompt, params: params_from(&v), stream: v["stream"].as_bool().unwrap_or(false), chat })
+}
+
+fn submit(p: &Prepared, tx: &Sender<Msg>) -> Result<(Receiver<Ev>, Arc<AtomicBool>), (u16, String)> {
     let (rtx, rrx) = channel();
-    tx.send(Msg::Job(Job { model: model.clone(), prompt, params: params_from(&v), reply: rtx })).map_err(|_| (503, "engine stopped".to_string()))?;
-    let f = rrx.recv().map_err(|_| (500, "engine dropped request".to_string()))?.map_err(|e| (400, e))?;
-    if let Some(e) = f.error {
-        return Err((400, e));
+    let abort = Arc::new(AtomicBool::new(false));
+    let job = Job { model: p.model.clone(), prompt: p.prompt.clone(), params: p.params.clone(), reply: rtx, abort: abort.clone() };
+    tx.send(Msg::Job(job)).map_err(|_| (503, "engine stopped".to_string()))?;
+    Ok((rrx, abort))
+}
+
+fn wait(rrx: &Receiver<Ev>) -> Result<Finished, (u16, String)> {
+    loop {
+        match rrx.recv() {
+            Ok(Ev::Token(_)) => {}
+            Ok(Ev::Done(r)) => {
+                let f = r.map_err(|e| (400, e))?;
+                return match f.error {
+                    Some(e) => Err((400, e)),
+                    None => Ok(f),
+                };
+            }
+            Err(_) => return Err((500, "engine dropped request".to_string())),
+        }
     }
+}
+
+fn finish_reason(f: &Finished, p: &SamplingParams) -> &'static str {
+    if f.output.len() >= p.max_new_tokens { "length" } else { "stop" }
+}
+
+fn usage(f: &Finished) -> Value {
+    json!({"prompt_tokens": f.prompt_len, "completion_tokens": f.output.len(), "cached_tokens": f.cached_tokens})
+}
+
+fn complete(p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) -> Result<Value, (u16, String)> {
+    let (rrx, _abort) = submit(p, tx)?;
+    let f = wait(&rrx)?;
     let text = tok.decode(&f.output, true).unwrap_or_default();
-    Ok(json!({
-        "id": f.id, "model": model, "text": text, "token_ids": f.output,
-        "usage": {"prompt_tokens": f.prompt_len, "completion_tokens": f.output.len(), "cached_tokens": f.cached_tokens},
-    }))
+    Ok(if p.chat {
+        json!({
+            "id": f.id, "object": "chat.completion", "model": p.model, "token_ids": f.output,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason(&f, &p.params)}],
+            "usage": usage(&f),
+        })
+    } else {
+        json!({"id": f.id, "model": p.model, "text": text, "token_ids": f.output, "usage": usage(&f)})
+    })
+}
+
+pub struct Detok {
+    ids: Vec<u32>,
+    sent: usize,
+}
+
+impl Detok {
+    pub fn new() -> Self {
+        Self { ids: vec![], sent: 0 }
+    }
+    pub fn push(&mut self, tok: &Tokenizer, id: u32) -> String {
+        self.ids.push(id);
+        let text = tok.decode(&self.ids, true).unwrap_or_default();
+        if text.ends_with('\u{FFFD}') || text.len() <= self.sent || !text.is_char_boundary(self.sent) {
+            return String::new();
+        }
+        let d = text[self.sent..].to_string();
+        self.sent = text.len();
+        d
+    }
+}
+
+impl Default for Detok {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn chunk(p: &Prepared, id: Option<u64>, delta: &str, token: Option<u32>, finish: Option<&str>) -> Value {
+    let choice = if p.chat {
+        json!({"index": 0, "delta": {"content": delta}, "token_ids": token.map_or(vec![], |t| vec![t]), "finish_reason": finish})
+    } else {
+        json!({"index": 0, "text": delta, "token_ids": token.map_or(vec![], |t| vec![t]), "finish_reason": finish})
+    };
+    json!({"id": id, "object": if p.chat { "chat.completion.chunk" } else { "text_completion" }, "model": p.model, "choices": [choice]})
+}
+
+fn write_chunk(w: &mut dyn Write, data: &str) -> std::io::Result<()> {
+    write!(w, "{:x}\r\n{data}\r\n", data.len())?;
+    w.flush()
+}
+
+fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) {
+    let (rrx, abort) = match submit(p, tx) {
+        Ok(x) => x,
+        Err((c, m)) => return reply(req, c, json!({"error": m})),
+    };
+    let mut w = req.into_writer();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let mut ok = w.write_all(head.as_bytes()).and_then(|_| w.flush()).is_ok();
+    let mut detok = Detok::new();
+    while ok {
+        let frame = match rrx.recv() {
+            Ok(Ev::Token(t)) => chunk(p, None, &detok.push(tok, t), Some(t), None),
+            Ok(Ev::Done(Ok(f))) if f.error.is_none() => {
+                let mut c = chunk(p, Some(f.id), "", None, Some(finish_reason(&f, &p.params)));
+                c["usage"] = usage(&f);
+                let end = format!("data: {c}\n\ndata: [DONE]\n\n");
+                let _ = write_chunk(&mut *w, &end).and_then(|_| write_chunk(&mut *w, ""));
+                return;
+            }
+            Ok(Ev::Done(Ok(f))) => json!({"error": f.error}),
+            Ok(Ev::Done(Err(e))) => json!({"error": e}),
+            Err(_) => json!({"error": "engine dropped request"}),
+        };
+        let done = frame.get("error").is_some();
+        ok = write_chunk(&mut *w, &format!("data: {frame}\n\n")).is_ok();
+        if done {
+            let _ = write_chunk(&mut *w, "data: [DONE]\n\n").and_then(|_| write_chunk(&mut *w, ""));
+            return;
+        }
+    }
+    abort.store(true, Ordering::Relaxed);
+}
+
+fn completions(req: tiny_http::Request, body: &str, tx: &Sender<Msg>, models: &HashMap<String, Model>, chat: bool) {
+    let p = match prepare(body, models, chat) {
+        Ok(p) => p,
+        Err((c, m)) => return reply(req, c, json!({"error": m})),
+    };
+    let tok = &models[&p.model].tok;
+    if p.stream {
+        return stream(req, &p, tx, tok);
+    }
+    match complete(&p, tx, tok) {
+        Ok(v) => reply(req, 200, v),
+        Err((c, m)) => reply(req, c, json!({"error": m})),
+    }
 }
 
 pub struct Server {
     http: tiny_http::Server,
     tx: Sender<Msg>,
-    toks: Arc<HashMap<String, Tokenizer>>,
+    models: Arc<HashMap<String, Model>>,
 }
 
 pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
-    let mut toks = HashMap::new();
+    let mut models = HashMap::new();
     for e in &engine.entries {
-        let t = Tokenizer::from_file(e.path.join("tokenizer.json")).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
-        toks.insert(e.name.clone(), t);
+        let tok = Tokenizer::from_file(e.path.join("tokenizer.json")).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
+        models.insert(e.name.clone(), Model { tok, chat: ChatTemplate::load(&e.path) });
     }
     let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?;
     let (tx, rx) = channel::<Msg>();
     std::thread::spawn(move || engine_loop(engine, rx));
-    Ok(Server { http, tx, toks: Arc::new(toks) })
+    Ok(Server { http, tx, models: Arc::new(models) })
 }
 
 fn reply(req: tiny_http::Request, code: u16, out: Value) {
@@ -152,16 +318,14 @@ impl Server {
 
     pub fn run(self) {
         for mut req in self.http.incoming_requests() {
-            let (tx, toks) = (self.tx.clone(), self.toks.clone());
+            let (tx, models) = (self.tx.clone(), self.models.clone());
             std::thread::spawn(move || {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
                 let (code, out) = match (req.method(), req.url()) {
-                    (tiny_http::Method::Post, "/v1/completions") => match handle(&body, &tx, &toks) {
-                        Ok(v) => (200, v),
-                        Err((c, m)) => (c, json!({"error": m})),
-                    },
-                    (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": toks.keys().collect::<Vec<_>>()})),
+                    (tiny_http::Method::Post, "/v1/completions") => return completions(req, &body, &tx, &models, false),
+                    (tiny_http::Method::Post, "/v1/chat/completions") => return completions(req, &body, &tx, &models, true),
+                    (tiny_http::Method::Get, "/v1/models") => (200, json!({"data": models.keys().collect::<Vec<_>>()})),
                     _ => (404, json!({"error": "not found"})),
                 };
                 reply(req, code, out);

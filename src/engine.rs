@@ -4,7 +4,7 @@ use crate::batch::{BatchInput, SeqWork};
 use crate::kv::{BlockPool, KvCache};
 use crate::models::{self, ModelAdapter};
 use crate::sampler::SamplingParams;
-use crate::scheduler::{Finished, Request, SchedConfig, Scheduler, StepOut};
+use crate::scheduler::{Finished, Request, SchedConfig, Scheduler, StepEvent, StepOut};
 use anyhow::{Result, bail};
 use candle_core::{DType, Device};
 use std::path::PathBuf;
@@ -176,6 +176,17 @@ impl Engine {
 
     /// Run one engine step for one model. Returns requests that finished.
     pub fn step(&mut self) -> Result<Vec<Finished>> {
+        Ok(self
+            .step_events()?
+            .into_iter()
+            .filter_map(|ev| match ev {
+                StepEvent::Finished(f) => Some(f),
+                StepEvent::Token { .. } => None,
+            })
+            .collect())
+    }
+
+    pub fn step_events(&mut self) -> Result<Vec<StepEvent>> {
         let n = self.entries.len();
         for k in 0..n {
             let idx = (self.rr + k) % n;
@@ -198,7 +209,7 @@ impl Engine {
         Ok(vec![])
     }
 
-    fn step_model(&mut self, idx: usize) -> Result<Vec<Finished>> {
+    fn step_model(&mut self, idx: usize) -> Result<Vec<StepEvent>> {
         self.clock += 1;
         self.stats.steps += 1;
         let admit = self.want_load.is_none_or(|w| w == idx);
@@ -206,7 +217,8 @@ impl Engine {
         let e = &mut self.entries[idx];
         let l = e.loaded.as_mut().unwrap();
         l.last_used = self.clock;
-        let (plan, mut done) = e.sched.schedule(&mut l.pool, admit);
+        let (plan, rejected) = e.sched.schedule(&mut l.pool, admit);
+        let mut done: Vec<StepEvent> = rejected.into_iter().map(StepEvent::Finished).collect();
         if plan.is_empty() {
             return Ok(done);
         }

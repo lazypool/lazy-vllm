@@ -45,6 +45,12 @@ pub struct Finished {
     pub preemptions: u32,
 }
 
+#[derive(Debug, Clone)]
+pub enum StepEvent {
+    Token { id: u64, token: u32 },
+    Finished(Finished),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SchedConfig {
     pub block_size: usize,
@@ -198,10 +204,11 @@ impl Scheduler {
     }
 
     /// Apply a finished step. `out` holds one entry per plan entry that needed logits, in plan order.
-    pub fn commit(&mut self, plan: &Plan, out: &StepOut, pool: &mut BlockPool, eos: &[u32], max_pos: usize) -> Vec<Finished> {
+    pub fn commit(&mut self, plan: &Plan, out: &StepOut, pool: &mut BlockPool, eos: &[u32], max_pos: usize) -> Vec<StepEvent> {
         let bs = self.cfg.block_size;
         let mut k = 0;
         let mut done = Vec::new();
+        let mut events = Vec::new();
         self.stats.steps += 1;
         for &(idx, q) in plan {
             let r = &mut self.running[idx];
@@ -222,6 +229,7 @@ impl Scheduler {
                 };
                 k += 1;
                 r.tokens.push(tok);
+                events.push(StepEvent::Token { id: r.id, token: tok });
                 let n_out = r.tokens.len() - r.prompt_len;
                 if n_out >= r.params.max_new_tokens || (!r.params.ignore_eos && eos.contains(&tok)) || r.tokens.len() >= max_pos {
                     done.push(idx);
@@ -229,13 +237,11 @@ impl Scheduler {
             }
         }
         done.sort_unstable();
-        done.iter()
-            .rev()
-            .map(|&i| {
-                let mut r = self.running.remove(i);
-                release_all(pool, &mut r.blocks);
-                Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions }
-            })
-            .collect()
+        events.extend(done.iter().rev().map(|&i| {
+            let mut r = self.running.remove(i);
+            release_all(pool, &mut r.blocks);
+            StepEvent::Finished(Finished { id: r.id, output: r.output().to_vec(), error: None, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions })
+        }));
+        events
     }
 }
