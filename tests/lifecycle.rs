@@ -87,7 +87,7 @@ fn http_queue_full_health_and_models() {
     let addr = http::start(e);
     let (code, v) = http::json(addr, "POST", "/v1/completions", r#"{"model":"t","prompt":"the cat","max_tokens":2}"#);
     assert_eq!(code, 503, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("full"));
+    assert!(v["error"]["message"].as_str().unwrap().contains("full"));
     let (code, v) = http::json(addr, "GET", "/health", "");
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["status"], "ok");

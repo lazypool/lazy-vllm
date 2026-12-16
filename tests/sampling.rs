@@ -109,10 +109,11 @@ fn stop_strings_and_finish_reasons() {
     let body = format!(r#"{{"model":"t","prompt":"the cat sat on the mat","max_tokens":16,"ignore_eos":true,"stop":["{word}"]}}"#);
     let (code, v) = http::json(addr, "POST", "/v1/completions", &body);
     assert_eq!(code, 200, "{v}");
-    assert_eq!(v["finish_reason"], "stop");
-    assert_eq!(v["stop_reason"], word);
-    assert_eq!(v["token_ids"].as_array().unwrap().len(), first + 1);
-    assert!(!v["text"].as_str().unwrap().contains(word), "stop string is not part of the text: {v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "stop");
+    assert_eq!(c["stop_reason"], word);
+    assert_eq!(c["token_ids"].as_array().unwrap().len(), first + 1);
+    assert!(!c["text"].as_str().unwrap().contains(word), "stop string is not part of the text: {v}");
     let (_, v) = http::json(addr, "POST", "/v1/completions", r#"{"model":"t","prompt":"the cat","max_tokens":3,"ignore_eos":true}"#);
-    assert_eq!(v["finish_reason"], "length");
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
 }

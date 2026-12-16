@@ -18,6 +18,6 @@ fn tiny_model_is_deterministic_and_served() {
     let addr = http::start(e);
     let (code, v) = http::json(addr, "POST", "/v1/completions", r#"{"model":"t","prompt":"the cat sat on the mat","max_tokens":8,"ignore_eos":true}"#);
     assert_eq!(code, 200, "{v}");
-    let got: Vec<u32> = v["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+    let got: Vec<u32> = v["choices"][0]["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
     assert_eq!(got, want);
 }

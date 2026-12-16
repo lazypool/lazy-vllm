@@ -89,9 +89,10 @@ fn completions_stream_tokens_incrementally() {
     let req = r#"{"model":"t","prompt":"the cat sat on the mat","max_tokens":8,"ignore_eos":true}"#;
     let (code, whole) = http::json(addr, "POST", "/v1/completions", req);
     assert_eq!(code, 200, "{whole}");
-    let want: Vec<u32> = whole["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
-    let (frames, done) = sse(addr, "/v1/completions", &req.replace("\"ignore_eos\"", "\"stream\":true,\"ignore_eos\""));
+    let want: Vec<u32> = whole["choices"][0]["token_ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+    let (frames, done) = sse(addr, "/v1/completions", &req.replace("\"ignore_eos\"", "\"stream\":true,\"stream_options\":{\"include_usage\":true},\"ignore_eos\""));
     assert!(done, "missing [DONE]");
+    let (usage, frames) = frames.split_last().unwrap();
     let (last, toks) = frames.split_last().unwrap();
     assert_eq!(toks.len(), 8, "one frame per token");
     let mut got = vec![];
@@ -103,9 +104,11 @@ fn completions_stream_tokens_incrementally() {
         text += f["choices"][0]["text"].as_str().unwrap();
     }
     assert_eq!(got, want, "streamed tokens differ from the non-stream result");
-    assert_eq!(text, whole["text"].as_str().unwrap());
+    assert_eq!(text, whole["choices"][0]["text"].as_str().unwrap());
     assert_eq!(last["choices"][0]["finish_reason"], "length");
-    assert_eq!(last["usage"]["completion_tokens"], 8);
+    assert_eq!(usage["choices"], serde_json::json!([]));
+    assert_eq!(usage["usage"], whole["usage"]);
+    assert_eq!(usage["usage"]["completion_tokens"], 8);
 }
 
 #[test]
@@ -139,7 +142,7 @@ fn chat_template_renders_and_serves() {
     e2.register("t", &dir).unwrap();
     let id = e2.add("t", prompt, greedy(5)).unwrap();
     let done = by_id(e2.run_until_idle().unwrap());
-    assert_eq!(v["token_ids"], serde_json::json!(done[&id].output));
+    assert_eq!(v["choices"][0]["token_ids"], serde_json::json!(done[&id].output));
     let (frames, done) = sse(addr, "/v1/chat/completions", &body.replace("\"ignore_eos\"", "\"stream\":true,\"ignore_eos\""));
     assert!(done);
     assert_eq!(frames.len(), 6);
@@ -160,15 +163,74 @@ fn stream_cuts_stop_string_like_non_stream() {
     let req = format!(r#"{{"model":"t","prompt":"the cat sat on the mat","max_tokens":16,"ignore_eos":true,"stop":["{word}"]}}"#);
     let (code, whole) = http::json(addr, "POST", "/v1/completions", &req);
     assert_eq!(code, 200, "{whole}");
-    assert_eq!(whole["finish_reason"], "stop");
-    assert_eq!(whole["stop_reason"], word);
+    assert_eq!(whole["choices"][0]["finish_reason"], "stop");
+    assert_eq!(whole["choices"][0]["stop_reason"], word);
     let (frames, done) = sse(addr, "/v1/completions", &req.replace("\"ignore_eos\"", "\"stream\":true,\"ignore_eos\""));
     assert!(done);
     let text: String = frames.iter().map(|f| f["choices"][0]["text"].as_str().unwrap()).collect();
-    assert_eq!(text, whole["text"].as_str().unwrap());
+    assert_eq!(text, whole["choices"][0]["text"].as_str().unwrap());
     assert!(!text.contains(word));
     let last = frames.last().unwrap();
     assert_eq!(last["choices"][0]["finish_reason"], "stop");
     assert_eq!(last["choices"][0]["stop_reason"], word);
-    assert_eq!(frames.len() - 1, whole["token_ids"].as_array().unwrap().len());
+    assert_eq!(frames.len() - 1, whole["choices"][0]["token_ids"].as_array().unwrap().len());
+    assert!(last.get("usage").is_none(), "usage is sent only with stream_options.include_usage: {last}");
+}
+
+#[test]
+fn responses_follow_the_openai_shape() {
+    let dir = tiny::llama("openai", Some(CHATML));
+    let mut e = engine(DType::F32, |_| {});
+    e.register("t", &dir).unwrap();
+    let addr = http::start(e);
+    let prompt = tiny::ids("the cat sat on the mat");
+    let (code, v) = http::json(addr, "POST", "/v1/completions", r#"{"model":"t","prompt":"the cat sat on the mat","max_tokens":4,"ignore_eos":true}"#);
+    assert_eq!(code, 200, "{v}");
+    assert!(v["id"].as_str().unwrap().starts_with("cmpl-"), "{v}");
+    assert_eq!(v["object"], "text_completion");
+    assert!(v["created"].as_u64().unwrap() > 0);
+    assert_eq!(v["model"], "t");
+    assert_eq!(v["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(v["choices"][0]["index"], 0);
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
+    assert!(v["choices"][0]["text"].is_string());
+    let u = &v["usage"];
+    assert_eq!(u["prompt_tokens"], prompt.len());
+    assert_eq!(u["completion_tokens"], 4);
+    assert_eq!(u["total_tokens"], prompt.len() + 4);
+    assert!(u["prompt_tokens_details"]["cached_tokens"].is_u64());
+    let ids = serde_json::to_string(&prompt).unwrap();
+    let (_, by_ids) = http::json(addr, "POST", "/v1/completions", &format!(r#"{{"model":"t","prompt":{ids},"max_tokens":4,"ignore_eos":true}}"#));
+    assert_eq!(by_ids["choices"][0]["token_ids"], v["choices"][0]["token_ids"]);
+    assert_eq!(by_ids["usage"]["prompt_tokens"], prompt.len());
+
+    let chat = r#"{"model":"t","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":3,"ignore_eos":true}"#;
+    let (code, c) = http::json(addr, "POST", "/v1/chat/completions", chat);
+    assert_eq!(code, 200, "{c}");
+    assert!(c["id"].as_str().unwrap().starts_with("chatcmpl-"), "{c}");
+    assert_eq!(c["object"], "chat.completion");
+    assert_eq!(c["usage"]["completion_tokens"], 3);
+    let (frames, done) = sse(addr, "/v1/chat/completions", &chat.replace("\"ignore_eos\"", "\"stream\":true,\"stream_options\":{\"include_usage\":true},\"ignore_eos\""));
+    assert!(done);
+    assert_eq!(frames.len(), 5, "3 tokens, a finish frame and a usage frame");
+    let sid = frames[0]["id"].as_str().unwrap();
+    assert!(sid.starts_with("chatcmpl-"));
+    assert!(frames.iter().all(|f| f["id"] == sid && f["object"] == "chat.completion.chunk" && f["created"].is_u64()));
+    assert_eq!(frames[0]["choices"][0]["delta"]["role"], "assistant");
+    assert!(frames[1]["choices"][0]["delta"].get("role").is_none());
+    let content: String = frames.iter().filter_map(|f| f["choices"][0]["delta"]["content"].as_str()).collect();
+    assert_eq!(content, c["choices"][0]["message"]["content"].as_str().unwrap());
+    assert_eq!(frames[4]["choices"], serde_json::json!([]));
+    assert_eq!(frames[4]["usage"]["completion_tokens"], 3);
+
+    for (body, code) in [
+        (r#"{"model":"t","prompt":"the cat","n":2}"#, 400),
+        (r#"{"model":"t","prompt":["the cat"]}"#, 400),
+        (r#"{"model":"nope","prompt":"the cat"}"#, 404),
+    ] {
+        let (got, v) = http::json(addr, "POST", "/v1/completions", body);
+        assert_eq!(got, code, "{body}: {v}");
+        assert_eq!(v["error"]["code"], code);
+        assert!(v["error"]["message"].is_string() && v["error"]["type"].is_string(), "{v}");
+    }
 }

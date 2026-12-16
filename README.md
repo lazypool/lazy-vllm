@@ -29,7 +29,7 @@ with it). Its queued requests wait and reload it later.
 
 | Method | Path | |
 |---|---|---|
-| POST | `/v1/completions` | `prompt` (text) or `prompt_ids` |
+| POST | `/v1/completions` | `prompt` (text or a list of token ids) or `prompt_ids` |
 | POST | `/v1/chat/completions` | `messages` with roles `system`, `user`, `assistant` |
 | GET | `/v1/models` | `id` and `max_model_len` per model |
 | GET | `/health` | queue depth, running count, loaded bytes, device probe (`gpu_ok`); 503 when the probe fails |
@@ -40,7 +40,7 @@ Request fields for both completion endpoints:
 
 | Field | Default | |
 |---|---|---|
-| `max_tokens` | 16 | |
+| `max_tokens` | 16 | `max_completion_tokens` is accepted too |
 | `temperature` | 0 | 0 = greedy (argmax) |
 | `top_k`, `top_p`, `min_p` | 0, 1.0, 0 | `min_p` drops tokens below `min_p` x the top probability, before top-k/top-p |
 | `repetition_penalty` | 1.0 | counts prompt and output tokens |
@@ -50,12 +50,18 @@ Request fields for both completion endpoints:
 | `seed` | 0 | per-request sampling stream |
 | `ignore_eos` | false | |
 | `stream` | false | server-sent events, one frame per token, then `data: [DONE]` |
+| `stream_options.include_usage` | false | adds a final frame with empty `choices` and `usage` |
+| `n` | 1 | other values are a 400 |
 
 Under greedy decoding (`temperature` 0) the penalties, `min_p` and `logit_bias`
 have no effect; stop strings still apply.
 
-Responses carry `finish_reason` (`stop`, `length`, or `abort` for a cancelled
-request) and `stop_reason` (`"eos"` or the matched stop string). Chat
+Responses follow the OpenAI shape: `id` (`cmpl-N` or `chatcmpl-N`), `object`,
+`created`, `model`, one entry in `choices` and `usage` (`prompt_tokens`,
+`completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`).
+Each choice carries `token_ids`, `finish_reason` (`stop`, `length`, or `abort`
+for a cancelled request) and `stop_reason` (`"eos"` or the matched stop string).
+Errors are `{"error": {"message", "type", "code"}}`. Chat
 templates are recognised by family (ChatML, Llama 3, Gemma) and rendered
 natively, not evaluated as Jinja; any other template is a 400. A streaming
 client that disconnects cancels its request and frees its KV blocks. Each

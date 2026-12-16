@@ -14,6 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use tokenizers::Tokenizer;
 
 pub enum Ev {
+    Started(u64),
     Token(u32),
     Done(Result<Finished, (u16, String)>),
 }
@@ -29,7 +30,7 @@ pub struct Job {
 fn params_from(v: &Value) -> SamplingParams {
     let d = SamplingParams::default();
     SamplingParams {
-        max_new_tokens: v["max_tokens"].as_u64().map_or(d.max_new_tokens, |x| x as usize),
+        max_new_tokens: v["max_tokens"].as_u64().or(v["max_completion_tokens"].as_u64()).map_or(d.max_new_tokens, |x| x as usize),
         temperature: v["temperature"].as_f64().map_or(d.temperature, |x| x as f32),
         top_k: v["top_k"].as_u64().map_or(d.top_k, |x| x as usize),
         top_p: v["top_p"].as_f64().map_or(d.top_p, |x| x as f32),
@@ -80,6 +81,7 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
         for j in jobs {
             match engine.add(&j.model, j.prompt, j.params) {
                 Ok(id) => {
+                    let _ = j.reply.send(Ev::Started(id));
                     waiters.insert(id, (j.reply, j.abort));
                 }
                 Err(e) => {
@@ -150,25 +152,41 @@ struct Prepared {
     prompt: Vec<u32>,
     params: SamplingParams,
     stream: bool,
+    usage: bool,
     chat: bool,
+    created: u64,
 }
 
 fn prepare(body: &str, models: &HashMap<String, Model>, chat: bool) -> Result<Prepared, (u16, String)> {
     let v: Value = serde_json::from_str(body).map_err(|e| (400, e.to_string()))?;
     let model = v["model"].as_str().ok_or((400, "missing model".to_string()))?.to_string();
     let m = models.get(&model).ok_or((404, format!("unknown model {model}")))?;
+    if v["n"].as_u64().is_some_and(|n| n != 1) {
+        return Err((400, "only n = 1 is supported".into()));
+    }
     let prompt: Vec<u32> = if chat {
         let msgs = chat::messages(&v["messages"]).map_err(|e| (400, e.to_string()))?;
         let text = m.chat.render(&msgs).map_err(|e| (400, e.to_string()))?;
         m.tok.encode(text, false).map_err(|e| (400, e.to_string()))?.get_ids().to_vec()
     } else {
-        match (&v["prompt_ids"], v["prompt"].as_str()) {
-            (Value::Array(a), _) => a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect(),
-            (_, Some(s)) => m.tok.encode(s, true).map_err(|e| (400, e.to_string()))?.get_ids().to_vec(),
+        match (&v["prompt_ids"], &v["prompt"]) {
+            (Value::Array(a), _) | (_, Value::Array(a)) => {
+                a.iter().map(|x| x.as_u64().map(|x| x as u32)).collect::<Option<_>>().ok_or((400, "prompt must be a string or a list of token ids".to_string()))?
+            }
+            (_, Value::String(s)) => m.tok.encode(s.as_str(), true).map_err(|e| (400, e.to_string()))?.get_ids().to_vec(),
             _ => return Err((400, "missing prompt".into())),
         }
     };
-    Ok(Prepared { model, prompt, params: params_from(&v), stream: v["stream"].as_bool().unwrap_or(false), chat })
+    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Ok(Prepared {
+        model,
+        prompt,
+        params: params_from(&v),
+        stream: v["stream"].as_bool().unwrap_or(false),
+        usage: v["stream_options"]["include_usage"].as_bool().unwrap_or(false),
+        chat,
+        created,
+    })
 }
 
 pub struct AbortOnDrop(pub Arc<AtomicBool>);
@@ -216,7 +234,7 @@ fn submit(p: &Prepared, tx: &Sender<Msg>) -> Result<(Receiver<Ev>, AbortOnDrop),
 fn wait(rrx: &Receiver<Ev>) -> Result<Finished, (u16, String)> {
     loop {
         match rrx.recv() {
-            Ok(Ev::Token(_)) => {}
+            Ok(Ev::Started(_) | Ev::Token(_)) => {}
             Ok(Ev::Done(r)) => {
                 let f = r?;
                 return match f.error {
@@ -247,7 +265,29 @@ fn stop_cut(f: &Finished, text: &str) -> usize {
 }
 
 fn usage(f: &Finished) -> Value {
-    json!({"prompt_tokens": f.prompt_len, "completion_tokens": f.output.len(), "cached_tokens": f.cached_tokens})
+    json!({
+        "prompt_tokens": f.prompt_len, "completion_tokens": f.output.len(), "total_tokens": f.prompt_len + f.output.len(),
+        "prompt_tokens_details": {"cached_tokens": f.cached_tokens},
+    })
+}
+
+fn envelope(p: &Prepared, id: u64, stream: bool) -> Value {
+    let (prefix, object) = match (p.chat, stream) {
+        (true, true) => ("chatcmpl", "chat.completion.chunk"),
+        (true, false) => ("chatcmpl", "chat.completion"),
+        (false, _) => ("cmpl", "text_completion"),
+    };
+    json!({"id": format!("{prefix}-{id}"), "object": object, "created": p.created, "model": p.model})
+}
+
+fn error(code: u16, message: &str) -> Value {
+    let kind = match code {
+        400 => "BadRequestError",
+        404 => "NotFoundError",
+        503 => "ServiceUnavailableError",
+        _ => "InternalServerError",
+    };
+    json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
 }
 
 fn complete(p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) -> Result<Value, (u16, String)> {
@@ -256,15 +296,16 @@ fn complete(p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) -> Result<Value, (u
     let mut text = tok.decode(&f.output, true).unwrap_or_default();
     text.truncate(stop_cut(&f, &text));
     let (reason, stop_reason) = finish(&f);
-    Ok(if p.chat {
-        json!({
-            "id": f.id, "object": "chat.completion", "model": p.model, "token_ids": f.output,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason, "stop_reason": stop_reason}],
-            "usage": usage(&f),
-        })
+    let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": reason, "stop_reason": stop_reason, "token_ids": f.output});
+    if p.chat {
+        choice["message"] = json!({"role": "assistant", "content": text});
     } else {
-        json!({"id": f.id, "model": p.model, "text": text, "token_ids": f.output, "finish_reason": reason, "stop_reason": stop_reason, "usage": usage(&f)})
-    })
+        choice["text"] = json!(text);
+    }
+    let mut v = envelope(p, f.id, false);
+    v["choices"] = json!([choice]);
+    v["usage"] = usage(&f);
+    Ok(v)
 }
 
 pub struct Detok {
@@ -294,13 +335,18 @@ impl Default for Detok {
     }
 }
 
-fn chunk(p: &Prepared, id: Option<u64>, delta: &str, token: Option<u32>, finish: Option<&str>) -> Value {
-    let choice = if p.chat {
-        json!({"index": 0, "delta": {"content": delta}, "token_ids": token.map_or(vec![], |t| vec![t]), "finish_reason": finish})
+fn chunk(p: &Prepared, id: u64, delta: &str, token: Option<u32>, finish: Option<&str>, first: bool) -> Value {
+    let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": finish, "token_ids": token.map_or(vec![], |t| vec![t])});
+    if !p.chat {
+        choice["text"] = json!(delta);
+    } else if first {
+        choice["delta"] = json!({"role": "assistant", "content": delta});
     } else {
-        json!({"index": 0, "text": delta, "token_ids": token.map_or(vec![], |t| vec![t]), "finish_reason": finish})
-    };
-    json!({"id": id, "object": if p.chat { "chat.completion.chunk" } else { "text_completion" }, "model": p.model, "choices": [choice]})
+        choice["delta"] = json!({"content": delta});
+    }
+    let mut v = envelope(p, id, true);
+    v["choices"] = json!([choice]);
+    v
 }
 
 fn write_chunk(w: &mut dyn Write, data: &str) -> std::io::Result<()> {
@@ -311,16 +357,20 @@ fn write_chunk(w: &mut dyn Write, data: &str) -> std::io::Result<()> {
 fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) {
     let (rrx, abort) = match submit(p, tx) {
         Ok(x) => x,
-        Err((c, m)) => return reply(req, c, json!({"error": m})),
+        Err((c, m)) => return reply(req, c, error(c, &m)),
     };
     let mut w = req.into_writer();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     let mut ok = w.write_all(head.as_bytes()).and_then(|_| w.flush()).is_ok();
     let mut detok = Detok::new();
     let hold = p.params.stop_strings.iter().map(String::len).max().unwrap_or(0);
-    let (mut full, mut sent) = (String::new(), 0);
+    let (mut full, mut sent, mut id, mut first) = (String::new(), 0, 0, true);
     while ok {
         let frame = match rrx.recv() {
+            Ok(Ev::Started(x)) => {
+                id = x;
+                continue;
+            }
             Ok(Ev::Token(t)) => {
                 full += &detok.push(tok, t);
                 let mut upto = full.len().saturating_sub(hold).max(sent);
@@ -329,21 +379,32 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
                 }
                 let delta = full[sent..upto].to_string();
                 sent = upto;
-                chunk(p, None, &delta, Some(t), None)
+                let c = chunk(p, id, &delta, Some(t), None, first);
+                first = false;
+                c
             }
             Ok(Ev::Done(Ok(f))) if f.error.is_none() => {
                 let cut = stop_cut(&f, &full).max(sent);
                 let (reason, stop_reason) = finish(&f);
-                let mut c = chunk(p, Some(f.id), &full[sent..cut], None, Some(reason));
+                let mut c = chunk(p, f.id, &full[sent..cut], None, Some(reason), first);
                 c["choices"][0]["stop_reason"] = stop_reason;
-                c["usage"] = usage(&f);
-                let end = format!("data: {c}\n\ndata: [DONE]\n\n");
-                let _ = write_chunk(&mut *w, &end).and_then(|_| write_chunk(&mut *w, ""));
+                let mut frames = vec![c];
+                if p.usage {
+                    let mut u = envelope(p, f.id, true);
+                    u["choices"] = json!([]);
+                    u["usage"] = usage(&f);
+                    frames.push(u);
+                }
+                let _ = frames
+                    .iter()
+                    .try_for_each(|c| write_chunk(&mut *w, &format!("data: {c}\n\n")))
+                    .and_then(|_| write_chunk(&mut *w, "data: [DONE]\n\n"))
+                    .and_then(|_| write_chunk(&mut *w, ""));
                 return;
             }
-            Ok(Ev::Done(Ok(f))) => json!({"error": f.error}),
-            Ok(Ev::Done(Err((_, e)))) => json!({"error": e}),
-            Err(_) => json!({"error": "engine dropped request"}),
+            Ok(Ev::Done(Ok(f))) => error(400, f.error.as_deref().unwrap_or_default()),
+            Ok(Ev::Done(Err((c, e)))) => error(c, &e),
+            Err(_) => error(500, "engine dropped request"),
         };
         let done = frame.get("error").is_some();
         ok = write_chunk(&mut *w, &format!("data: {frame}\n\n")).is_ok();
@@ -358,7 +419,7 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
 fn completions(req: tiny_http::Request, body: &str, tx: &Sender<Msg>, models: &HashMap<String, Model>, chat: bool) {
     let p = match prepare(body, models, chat) {
         Ok(p) => p,
-        Err((c, m)) => return reply(req, c, json!({"error": m})),
+        Err((c, m)) => return reply(req, c, error(c, &m)),
     };
     let tok = &models[&p.model].tok;
     if p.stream {
@@ -366,7 +427,7 @@ fn completions(req: tiny_http::Request, body: &str, tx: &Sender<Msg>, models: &H
     }
     match complete(&p, tx, tok) {
         Ok(v) => reply(req, 200, v),
-        Err((c, m)) => reply(req, c, json!({"error": m})),
+        Err((c, m)) => reply(req, c, error(c, &m)),
     }
 }
 
@@ -400,7 +461,7 @@ pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
 
 fn metrics(req: tiny_http::Request, tx: &Sender<Msg>, prom: bool) {
     let Some(snap) = query(tx, crate::metrics::snapshot) else {
-        return reply(req, 503, json!({"error": "engine stopped"}));
+        return reply(req, 503, error(503, "engine stopped"));
     };
     if !prom {
         return reply(req, 200, crate::metrics::stats_json(&snap));
@@ -435,7 +496,7 @@ impl Server {
                     (tiny_http::Method::Get, "/health") => health(&tx),
                     (tiny_http::Method::Get, "/metrics") => return metrics(req, &tx, true),
                     (tiny_http::Method::Get, "/stats") => return metrics(req, &tx, false),
-                    _ => (404, json!({"error": "not found"})),
+                    _ => (404, error(404, "not found")),
                 };
                 reply(req, code, out);
             });
