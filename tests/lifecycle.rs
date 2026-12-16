@@ -6,6 +6,7 @@ use lazy_vllm::scheduler::FinishReason;
 
 #[test]
 fn cancel_waiting_never_allocates() {
+    let _g = gpu();
     let dir = tiny::llama("cancel-wait", None);
     let mut e = engine(DType::F32, |c| c.kv_blocks = Some(16));
     e.register("t", &dir).unwrap();
@@ -40,6 +41,7 @@ fn cancel_waiting_never_allocates() {
 
 #[test]
 fn cancel_running_frees_blocks() {
+    let _g = gpu();
     let dir = tiny::llama("cancel-run", None);
     let mut e = engine(DType::F32, |c| c.kv_blocks = Some(16));
     e.register("t", &dir).unwrap();
@@ -66,6 +68,7 @@ fn cancel_running_frees_blocks() {
 
 #[test]
 fn queue_bound_is_a_distinct_error() {
+    let _g = gpu();
     let dir = tiny::llama("queue", None);
     let mut e = engine(DType::F32, |c| c.max_waiting = 2);
     e.register("t", &dir).unwrap();
@@ -81,6 +84,7 @@ fn queue_bound_is_a_distinct_error() {
 
 #[test]
 fn http_queue_full_health_and_models() {
+    let _g = gpu();
     let dir = tiny::llama("health", None);
     let mut e = engine(DType::F32, |c| c.max_waiting = 0);
     e.register("t", &dir).unwrap();
@@ -112,6 +116,7 @@ fn http_queue_full_health_and_models() {
 
 #[test]
 fn stream_disconnect_cancels_the_request() {
+    let _g = gpu();
     use std::io::Read;
     let dir = tiny::llama("disconnect", None);
     let mut e = engine(DType::F32, |_| {});

@@ -19,6 +19,7 @@ fn counts(logits: &[f32], p: &SamplingParams, prompt: &[u32], out: &[u32], n: u6
 
 #[test]
 fn greedy_ignores_every_new_param() {
+    let _g = gpu();
     let logits = [0.1, 2.0, 1.9, -1.0];
     let mut p = SamplingParams::greedy(4);
     p.repeat_penalty = 5.0;
@@ -31,6 +32,7 @@ fn greedy_ignores_every_new_param() {
 
 #[test]
 fn repeat_penalty_moves_mass_off_seen_tokens() {
+    let _g = gpu();
     let logits = [0.0, 2.0, 1.9, -1.0];
     let base = counts(&logits, &hot(0.01), &[1], &[], 200);
     assert_eq!(base.get(&1), Some(&200));
@@ -42,6 +44,7 @@ fn repeat_penalty_moves_mass_off_seen_tokens() {
 
 #[test]
 fn frequency_and_presence_penalties_count_output_only() {
+    let _g = gpu();
     let logits = [0.0, 2.0, 1.5, -1.0];
     let f = SamplingParams { frequency_penalty: 0.2, ..hot(0.01) };
     assert_eq!(counts(&logits, &f, &[1, 1, 1, 1], &[1, 1], 100).get(&1), Some(&100), "2.0 - 0.4 > 1.5; prompt is not counted");
@@ -52,6 +55,7 @@ fn frequency_and_presence_penalties_count_output_only() {
 
 #[test]
 fn min_p_drops_the_tail() {
+    let _g = gpu();
     let logits = [3.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let base = counts(&logits, &hot(1.0), &[], &[], 2000);
     assert!(base.keys().any(|&t| t >= 2), "without min_p the tail is sampled: {base:?}");
@@ -65,6 +69,7 @@ fn min_p_drops_the_tail() {
 
 #[test]
 fn logit_bias_forces_and_bans() {
+    let _g = gpu();
     let logits = [1.0, 1.0, 1.0, 1.0];
     let mut p = hot(1.0);
     p.logit_bias.insert(3, 50.0);
@@ -77,6 +82,7 @@ fn logit_bias_forces_and_bans() {
 
 #[test]
 fn stop_strings_and_finish_reasons() {
+    let _g = gpu();
     let dir = tiny::llama("stop", None);
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();

@@ -4,6 +4,7 @@ use common::*;
 
 #[test]
 fn tiny_model_is_deterministic_and_served() {
+    let _g = gpu();
     let dir = tiny::llama("smoke", None);
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();

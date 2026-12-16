@@ -10,6 +10,7 @@ const CHATML: &str = "{% for message in messages %}{{'<|im_start|>' + message['r
 
 #[test]
 fn step_events_deliver_every_token_in_order() {
+    let _g = gpu();
     let dir = tiny::llama("events", None);
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();
@@ -82,6 +83,7 @@ fn sse(addr: std::net::SocketAddr, path: &str, body: &str) -> (Vec<Value>, bool)
 
 #[test]
 fn completions_stream_tokens_incrementally() {
+    let _g = gpu();
     let dir = tiny::llama("sse", None);
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();
@@ -113,6 +115,7 @@ fn completions_stream_tokens_incrementally() {
 
 #[test]
 fn chat_template_renders_and_serves() {
+    let _g = gpu();
     let t = ChatTemplate::from_parts(Some(CHATML), None, None);
     let msgs = vec![Message { role: "system".into(), content: "she is a cat".into() }, Message { role: "user".into(), content: "hello".into() }];
     assert_eq!(t.render(&msgs).unwrap(), "<|im_start|>system\nshe is a cat<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n");
@@ -153,6 +156,7 @@ fn chat_template_renders_and_serves() {
 
 #[test]
 fn stream_cuts_stop_string_like_non_stream() {
+    let _g = gpu();
     let dir = tiny::llama("sse-stop", None);
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();
@@ -179,6 +183,7 @@ fn stream_cuts_stop_string_like_non_stream() {
 
 #[test]
 fn responses_follow_the_openai_shape() {
+    let _g = gpu();
     let dir = tiny::llama("openai", Some(CHATML));
     let mut e = engine(DType::F32, |_| {});
     e.register("t", &dir).unwrap();

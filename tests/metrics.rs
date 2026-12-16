@@ -47,6 +47,7 @@ fn check_prometheus(text: &str) -> HashMap<String, f64> {
 
 #[test]
 fn counters_advance_and_export() {
+    let _g = gpu();
     let dir = tiny::llama("metrics", None);
     let mut e = engine(DType::F32, |c| c.kv_blocks = Some(32));
     e.register("t", &dir).unwrap();
