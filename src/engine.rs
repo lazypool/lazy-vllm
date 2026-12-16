@@ -31,6 +31,15 @@ pub struct EngineConfig {
     /// Replay pure-decode steps from captured CUDA graphs (nano-vllm style).
     /// Kept after an A/B test (decode step 0.654x Llama-3.2-1B, 0.450x Gemma3).
     pub cuda_graph: bool,
+    /// Write K/V with one indexed-copy kernel per cache instead of candle's
+    /// `scatter_set` (which loops over tokens inside each thread). CUDA only.
+    pub kv_kernel: bool,
+    /// Capture every decode-graph bucket when a model loads instead of on first use.
+    pub capture_at_load: bool,
+    /// Fused CUDA RMSNorm (process-wide, see `kernels::FUSED`).
+    pub fused_ops: bool,
+    /// Fused CUDA RoPE and SiLU-mul (process-wide, see `kernels::FUSED_ROPE_SILU`).
+    pub fused_rope_silu: bool,
     pub max_waiting: usize,
 }
 
@@ -49,6 +58,10 @@ impl EngineConfig {
             prefix_caching: true,
             gpu_argmax: true,
             cuda_graph: true,
+            kv_kernel: true,
+            capture_at_load: true,
+            fused_ops: true,
+            fused_rope_silu: true,
             max_waiting: 256,
         }
     }
@@ -109,6 +122,8 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Self {
+        crate::kernels::FUSED.store(cfg.fused_ops, std::sync::atomic::Ordering::Relaxed);
+        crate::kernels::FUSED_ROPE_SILU.store(cfg.fused_rope_silu, std::sync::atomic::Ordering::Relaxed);
         Self { cfg, entries: vec![], next_id: 0, clock: 0, rr: 0, want_load: None, stats: EngineStats::default() }
     }
 
@@ -207,7 +222,15 @@ impl Engine {
         let model = models::load(&e.path, &e.overrides, dt, &self.cfg.device)?;
         let s = model.spec();
         let kv = KvCache::new(s.n_layers, (n_blocks + 1) * self.cfg.block_size, s.kv_width(), dt, &self.cfg.device)?;
-        e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + (n_blocks + 1) * block_bytes, last_used: self.clock, graphs: None });
+        let graphs = if self.cfg.cuda_graph && self.cfg.capture_at_load && self.cfg.device.is_cuda() {
+            let mut g = crate::graph::DecodeGraphs::new(self.cfg.max_seqs, s.max_pos, self.cfg.block_size, n_blocks as u32, n_blocks, &self.cfg.device)?;
+            g.kv_kernel = self.cfg.kv_kernel;
+            g.capture_all(model.as_ref(), &kv)?;
+            Some(g)
+        } else {
+            None
+        };
+        e.loaded = Some(Loaded { model, kv, pool: BlockPool::new(n_blocks, self.cfg.block_size), bytes: wb + (n_blocks + 1) * block_bytes, last_used: self.clock, graphs });
         e.sched.stats.loads += 1;
         self.stats.loads += 1;
         Ok(true)
@@ -272,7 +295,9 @@ impl Engine {
         let logits = if graph_ok {
             if l.graphs.is_none() {
                 let n = l.pool.num_blocks();
-                l.graphs = Some(crate::graph::DecodeGraphs::new(self.cfg.max_seqs, spec.max_pos, bs, n as u32, n, &self.cfg.device)?);
+                let mut g = crate::graph::DecodeGraphs::new(self.cfg.max_seqs, spec.max_pos, bs, n as u32, n, &self.cfg.device)?;
+                g.kv_kernel = self.cfg.kv_kernel;
+                l.graphs = Some(g);
             }
             let rows: Vec<crate::graph::Row> = plan
                 .iter()
@@ -291,7 +316,8 @@ impl Engine {
                     SeqWork { tokens: &r.tokens[r.num_computed..r.num_computed + q], start: r.num_computed, blocks: &r.blocks, need_logits: e.sched.needs_logits(i, q) }
                 })
                 .collect();
-            let b = BatchInput::build(&work, bs, &spec.windows, &self.cfg.device)?;
+            let mut b = BatchInput::build(&work, bs, &spec.windows, &self.cfg.device)?;
+            b.kv_kernel = self.cfg.kv_kernel && self.cfg.device.is_cuda();
             let out = l.model.forward(&b, &l.kv)?;
             if b.n_logits == 0 {
                 StepOut::Tokens(vec![])

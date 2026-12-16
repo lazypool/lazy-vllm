@@ -54,6 +54,9 @@ impl RmsNorm {
         Ok(Self { w, eps, offset })
     }
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if crate::kernels::fused(x) {
+            return crate::kernels::rms_norm(x, &self.w, self.eps);
+        }
         let dt = x.dtype();
         let xf = x.to_dtype(DType::F32)?;
         let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
@@ -90,10 +93,12 @@ pub struct Rope {
     sin: Tensor,
 }
 
-/// cos/sin rows gathered for this batch's positions: `[T, 1, rot/2]`.
+/// cos/sin rows gathered for this batch's positions: `[T, 1, rot/2]`; with
+/// fused kernels, the whole tables plus the positions they are indexed by.
 pub struct RopeRows {
     cos: Tensor,
     sin: Tensor,
+    pos: Option<Tensor>,
 }
 
 impl Rope {
@@ -104,13 +109,19 @@ impl Rope {
         Ok(Self { cos: mk(c)?, sin: mk(s)? })
     }
     pub fn rows(&self, b: &BatchInput) -> Result<RopeRows> {
-        Ok(RopeRows { cos: self.cos.index_select(&b.positions, 0)?.unsqueeze(1)?, sin: self.sin.index_select(&b.positions, 0)?.unsqueeze(1)? })
+        if crate::kernels::fused_rope_silu(&self.cos) {
+            return Ok(RopeRows { cos: self.cos.clone(), sin: self.sin.clone(), pos: Some(b.positions.clone()) });
+        }
+        Ok(RopeRows { cos: self.cos.index_select(&b.positions, 0)?.unsqueeze(1)?, sin: self.sin.index_select(&b.positions, 0)?.unsqueeze(1)?, pos: None })
     }
 }
 
 impl RopeRows {
     /// NeoX-style rotation of `x: [T, H, D]` (rotary_dim == D).
     pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
+        if let Some(pos) = &self.pos {
+            return crate::kernels::rope(x, &self.cos, &self.sin, pos);
+        }
         let half = x.dim(2)? / 2;
         let x1 = x.narrow(2, 0, half)?;
         let x2 = x.narrow(2, half, half)?;
@@ -160,8 +171,13 @@ pub fn paged_attention(
 ) -> Result<Tensor> {
     let (t, kvh, d) = (b.n_tokens, c.n_kv, c.head_dim);
     let g = c.n_heads / kvh;
-    cache.0.scatter_set(write_idx, &k.reshape((t, kvh * d))?.contiguous()?, 0)?;
-    cache.1.scatter_set(write_idx, &v.reshape((t, kvh * d))?.contiguous()?, 0)?;
+    if b.kv_kernel {
+        crate::kernels::kv_write(&cache.0, k, write_idx)?;
+        crate::kernels::kv_write(&cache.1, v, write_idx)?;
+    } else {
+        cache.0.scatter_set(write_idx, &k.reshape((t, kvh * d))?.contiguous()?, 0)?;
+        cache.1.scatter_set(write_idx, &v.reshape((t, kvh * d))?.contiguous()?, 0)?;
+    }
     if let Some(p) = &b.paged {
         return crate::kernels::paged_decode(q, &cache.0, &cache.1, p, c);
     }
@@ -234,6 +250,9 @@ impl GatedMlp {
     }
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let gu = self.gate_up.forward(x)?;
+        if matches!(self.act, Act::Silu) && crate::kernels::fused_rope_silu(&gu) {
+            return self.down.forward(&crate::kernels::silu_mul(&gu)?);
+        }
         let g = self.act.apply(&gu.narrow(1, 0, self.inter)?)?;
         let u = gu.narrow(1, self.inter, self.inter)?;
         self.down.forward(&(g * u)?)

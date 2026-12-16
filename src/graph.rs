@@ -49,6 +49,7 @@ pub struct DecodeGraphs {
     graphs: BTreeMap<usize, Captured>,
     pub captures: usize,
     pub replays: usize,
+    pub kv_kernel: bool,
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -75,6 +76,7 @@ impl DecodeGraphs {
             graphs: BTreeMap::new(),
             captures: 0,
             replays: 0,
+            kv_kernel: false,
         })
     }
 
@@ -84,7 +86,9 @@ impl DecodeGraphs {
 
     fn input(&self, b: usize) -> Result<BatchInput> {
         let paged = PagedDecode { block_tables: self.block_tables.clone(), ctx_lens: self.ctx_lens.narrow(0, 0, b)?, stride: self.stride.clone(), block_size: self.block_size };
-        BatchInput::paged_decode(self.tokens.narrow(0, 0, b)?, self.positions.narrow(0, 0, b)?, self.slots.narrow(0, 0, b)?, self.rows.narrow(0, 0, b)?, paged)
+        let mut x = BatchInput::paged_decode(self.tokens.narrow(0, 0, b)?, self.positions.narrow(0, 0, b)?, self.slots.narrow(0, 0, b)?, self.rows.narrow(0, 0, b)?, paged)?;
+        x.kv_kernel = self.kv_kernel;
+        Ok(x)
     }
 
     /// Write `rows` (padded to bucket `b`) into the static input tensors.
@@ -126,6 +130,22 @@ impl DecodeGraphs {
         let c = &self.graphs[&b];
         c.graph.launch()?;
         Ok(c.logits.narrow(0, 0, n)?)
+    }
+
+    /// Capture every bucket now, so no decode step stalls on a first capture.
+    #[cfg(feature = "cuda")]
+    pub fn capture_all(&mut self, model: &dyn ModelAdapter, kv: &KvCache) -> Result<()> {
+        for b in self.buckets.clone() {
+            if !self.graphs.contains_key(&b) {
+                self.capture(model, kv, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn capture_all(&mut self, _: &dyn ModelAdapter, _: &KvCache) -> Result<()> {
+        bail!("CUDA graphs need the cuda feature")
     }
 
     #[cfg(feature = "cuda")]

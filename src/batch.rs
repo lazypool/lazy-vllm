@@ -55,6 +55,8 @@ pub struct BatchInput {
     /// All rows are single-token decodes attended by the paged kernel
     /// (CUDA-graph path); `decode`, `prefill` and `masks` are then empty.
     pub paged: Option<crate::kernels::PagedDecode>,
+    /// Write K/V with the kv-write kernel instead of `scatter_set` (CUDA only).
+    pub kv_kernel: bool,
 }
 
 fn slots_of(blocks: &[u32], bs: usize, upto: usize) -> Vec<u32> {
@@ -170,6 +172,7 @@ impl BatchInput {
             perm,
             masks,
             paged: None,
+            kv_kernel: false,
         })
     }
 
@@ -190,11 +193,15 @@ impl BatchInput {
             perm: None,
             masks: vec![],
             paged: Some(paged),
+            kv_kernel: false,
         })
     }
 
     /// Scatter indices `[T, width]` for writing this step's K/V rows.
     pub fn write_index(&self, width: usize) -> Result<Tensor> {
+        if self.kv_kernel {
+            return Ok(self.write_slots.clone());
+        }
         Ok(self.write_slots.reshape((self.n_tokens, 1))?.broadcast_as((self.n_tokens, width))?.contiguous()?)
     }
 

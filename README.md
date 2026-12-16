@@ -20,8 +20,9 @@ target/release/lazy-vllm serve --model llama=/models/Llama-3.2-1B --model gemma=
 curl -s localhost:8000/v1/completions -d '{"model":"gemma","prompt":"The river","max_tokens":32}'
 ```
 
-Pure-decode steps replay per-batch-size CUDA graphs (captured on first use);
-prefill and mixed steps run eagerly. Models load on their first request. When the byte budget is full, the least
+Pure-decode steps replay per-batch-size CUDA graphs, all captured when the
+model loads; prefill and mixed steps run eagerly. `--max-batch-tokens` (default
+512) caps the tokens one step computes. Models load on their first request. When the byte budget is full, the least
 recently used model with no running requests is evicted (its prefix cache goes
 with it). Its queued requests wait and reload it later.
 

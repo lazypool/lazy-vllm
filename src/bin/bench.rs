@@ -168,6 +168,74 @@ fn decode_step_ms(cx: &Ctx, n: usize, prompt: usize, new_tokens: usize, f: impl 
     Ok(steps.iter().sum::<f64>() / steps.len() as f64)
 }
 
+/// Offline throughput: `n` requests of `inp` prompt tokens and `out` new tokens, all
+/// added at once. Splits wall time into steps that still prefill and pure-decode steps.
+fn offline(cx: &Ctx, reps: usize, n: usize, inp: usize, out: usize, budget: usize) -> Result<()> {
+    let (tput, pre, dec, nsteps) = offline_run(cx, reps, n, inp, out, budget, |_| {})?;
+    println!("# n={n} in={inp} out={out} budget={budget} steps={nsteps}");
+    stats("output tok/s", "tok/s", tput);
+    stats("steps that prefill: total", "ms", pre);
+    stats("pure-decode step: mean", "ms", dec);
+    Ok(())
+}
+
+type Runs = (Vec<f64>, Vec<f64>, Vec<f64>, usize);
+
+fn offline_run(cx: &Ctx, reps: usize, n: usize, inp: usize, out: usize, budget: usize, f: impl Fn(&mut EngineConfig)) -> Result<Runs> {
+    let (mut tput, mut pre, mut dec, mut nsteps) = (vec![], vec![], vec![], 0);
+    for rep in 0..=reps {
+        let mut e = cx.engine(|c| {
+            c.prefix_caching = false;
+            c.max_batch_tokens = budget;
+            c.max_seqs = c.max_seqs.max(n);
+            f(c)
+        })?;
+        e.add("m", rand_prompt(7, 16, cx.vocab), SamplingParams::greedy(2))?;
+        e.run_until_idle()?;
+        for i in 0..n {
+            e.add("m", rand_prompt(rep as u64 * 1000 + i as u64, inp, cx.vocab), SamplingParams::greedy(out))?;
+        }
+        let t0 = Instant::now();
+        let (mut tp, mut td, mut k) = (0.0, vec![], 0);
+        while e.has_work() {
+            let prefilling = e.entries[0].sched.waiting.len() + e.entries[0].sched.running.iter().filter(|r| r.num_computed < r.prompt_len).count() > 0;
+            let t = Instant::now();
+            e.step()?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if prefilling {
+                tp += ms;
+            } else {
+                td.push(ms);
+            }
+            k += 1;
+        }
+        let el = t0.elapsed().as_secs_f64();
+        if rep > 0 {
+            tput.push((n * out) as f64 / el);
+            pre.push(tp);
+            dec.push(td.iter().sum::<f64>() / td.len().max(1) as f64);
+            nsteps = k;
+        }
+    }
+    Ok((tput, pre, dec, nsteps))
+}
+
+/// A/B on the offline workload: total time of the steps that prefill, OFF vs ON.
+fn ab_prefill(cx: &Ctx, reps: usize, name: &str, (n, inp, out, budget): (usize, usize, usize, usize), f: fn(&mut EngineConfig, bool), threshold: f64) -> Result<()> {
+    println!("# n={n} in={inp} out={out} budget={budget}");
+    let (t0, p0, d0, _) = offline_run(cx, reps, n, inp, out, budget, |c| f(c, false))?;
+    let (t1, p1, d1, _) = offline_run(cx, reps, n, inp, out, budget, |c| f(c, true))?;
+    let po = stats(&format!("{name} OFF: prefill steps total"), "ms", p0);
+    let pn = stats(&format!("{name} ON:  prefill steps total"), "ms", p1);
+    stats(&format!("{name} OFF: pure-decode step"), "ms", d0);
+    stats(&format!("{name} ON:  pure-decode step"), "ms", d1);
+    stats(&format!("{name} OFF: output tok/s"), "tok/s", t0);
+    stats(&format!("{name} ON:  output tok/s"), "tok/s", t1);
+    let r = pn / po;
+    println!("{name}: ON/OFF = {r:.3} (keep if <= {threshold}) -> {}", if r <= threshold { "KEEP" } else { "DELETE" });
+    Ok(())
+}
+
 /// A/B: deletion candidates. Same workload with the mechanism off/on.
 fn ab(cx: &Ctx, reps: usize, name: &str, n: usize, prompt: usize, f: fn(&mut EngineConfig, bool), threshold: f64) -> Result<()> {
     let (mut off, mut on) = (vec![], vec![]);
@@ -193,11 +261,16 @@ fn main() -> Result<()> {
     }
     let mut dtype = DType::BF16;
     let mut reps = 5;
+    let (mut n, mut inp, mut out, mut budget) = (32, 128, 64, 512);
     let mut i = 2;
     while i < a.len() {
         match a[i].as_str() {
             "--dtype" => dtype = if a[i + 1] == "f32" { DType::F32 } else { DType::BF16 },
             "--reps" => reps = a[i + 1].parse()?,
+            "--n" => n = a[i + 1].parse()?,
+            "--in" => inp = a[i + 1].parse()?,
+            "--out" => out = a[i + 1].parse()?,
+            "--budget" => budget = a[i + 1].parse()?,
             o => bail!("unknown flag {o}"),
         }
         i += 2;
@@ -207,6 +280,13 @@ fn main() -> Result<()> {
     println!("# {} on {} {:?}, {reps} reps (+1 warm-up)", a[0], a[1], dtype);
     match a[0].as_str() {
         "batching" => batching(&cx, reps),
+        "offline" => offline(&cx, reps, n, inp, out, budget),
+        "fused-norm" => ab(&cx, reps, "fused RMSNorm", 32, 128, |c, on| {
+            c.fused_ops = on;
+            c.fused_rope_silu = false;
+        }, 0.85),
+        "fused-rope-silu" => ab(&cx, reps, "fused RoPE + SiLU-mul", 32, 128, |c, on| c.fused_rope_silu = on, 0.90),
+        "kv-kernel" => ab_prefill(&cx, reps, "kv-write kernel", (n, inp, out, budget), |c, on| c.kv_kernel = on, 0.75),
         "prefix" => prefix(&cx, reps),
         "chunked" => chunked(&cx, reps),
         "gpu-argmax" => ab(&cx, reps, "GPU greedy argmax", 32, 64, |c, on| c.gpu_argmax = on, 0.95),
