@@ -19,6 +19,8 @@ pub struct SamplingParams {
     pub min_p: f32,
     pub logit_bias: HashMap<u32, f32>,
     pub stop_strings: Vec<String>,
+    /// Number of top tokens to return per generated token (None = no logprobs).
+    pub logprobs: Option<usize>,
 }
 
 impl Default for SamplingParams {
@@ -36,6 +38,7 @@ impl Default for SamplingParams {
             min_p: 0.0,
             logit_bias: HashMap::new(),
             stop_strings: vec![],
+            logprobs: None,
         }
     }
 }
@@ -86,6 +89,40 @@ pub fn apply_penalties(logits: &mut [f32], p: &SamplingParams, prompt: &[u32], o
             }
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Chosen token log probability and the `top_n` most likely tokens from the
+/// distribution the sampler used (penalties and temperature applied for
+/// non-greedy requests, raw logits for greedy).
+pub fn token_logprobs(logits: &[f32], p: &SamplingParams, prompt: &[u32], output: &[u32], chosen: u32, top_n: usize) -> TokenLogprob {
+    let mut owned;
+    let logits = if p.temperature <= 0.0 || (p.logit_bias.is_empty() && p.repeat_penalty == 1.0 && p.frequency_penalty == 0.0 && p.presence_penalty == 0.0) {
+        logits
+    } else {
+        owned = logits.to_vec();
+        apply_penalties(&mut owned, p, prompt, output);
+        &owned[..]
+    };
+    let inv_t = if p.temperature > 0.0 { 1.0 / p.temperature } else { 1.0 };
+    let scaled: Vec<f32> = logits.iter().map(|&x| x * inv_t).collect();
+    let m = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut z = 0.0f64;
+    for &x in &scaled {
+        z += ((x - m) as f64).exp();
+    }
+    let lse = m as f64 + z.ln();
+    let lp = |t: u32| (scaled[t as usize] as f64 - lse) as f32;
+    let mut idx: Vec<u32> = (0..scaled.len() as u32).collect();
+    idx.sort_unstable_by(|&a, &b| scaled[b as usize].total_cmp(&scaled[a as usize]).then(a.cmp(&b)));
+    idx.truncate(top_n);
+    TokenLogprob { token: chosen, logprob: lp(chosen), top: idx.into_iter().map(|t| (t, lp(t))).collect() }
 }
 
 pub fn sample(logits: &[f32], p: &SamplingParams, rng: &mut ChaCha8Rng, prompt: &[u32], output: &[u32]) -> u32 {

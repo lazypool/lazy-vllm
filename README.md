@@ -50,6 +50,8 @@ Request fields for both completion endpoints:
 | `stop` | none | string or list; the stop string is cut from the returned text |
 | `seed` | 0 | per-request sampling stream |
 | `ignore_eos` | false | |
+| `logprobs` | none | completions: number of top tokens (0-20); chat: boolean |
+| `top_logprobs` | 0 | chat only: number of top tokens to return (0-20), needs `logprobs: true` |
 | `stream` | false | server-sent events, one frame per token, then `data: [DONE]` |
 | `stream_options.include_usage` | false | adds a final frame with empty `choices` and `usage` |
 | `n` | 1 | other values are a 400 |
@@ -62,6 +64,11 @@ Responses follow the OpenAI shape: `id` (`cmpl-N` or `chatcmpl-N`), `object`,
 `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`).
 Each choice carries `token_ids`, `finish_reason` (`stop`, `length`, or `abort`
 for a cancelled request) and `stop_reason` (`"eos"` or the matched stop string).
+With logprobs enabled, completions return `tokens`, `token_logprobs`,
+`top_logprobs` and `text_offset`, and chat returns `content` entries with
+`token`, `logprob`, `bytes` and `top_logprobs`; streaming frames carry one
+step each. Logprobs are taken from the distribution the sampler used (penalties
+and temperature applied, raw logits for greedy).
 Errors are `{"error": {"message", "type", "code"}}`. Chat
 templates are recognised by family (ChatML, Llama 3, Gemma) and rendered
 natively, not evaluated as Jinja; any other template is a 400. A streaming

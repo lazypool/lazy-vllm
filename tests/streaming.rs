@@ -24,7 +24,7 @@ fn step_events_deliver_every_token_in_order() {
         steps_with_tokens += evs.iter().any(|x| matches!(x, StepEvent::Token { .. })) as usize;
         for ev in evs {
             match ev {
-                StepEvent::Token { id, token } => {
+                StepEvent::Token { id, token, .. } => {
                     assert!(!fin.contains_key(&id), "token after finish");
                     toks.entry(id).or_default().push(token);
                 }

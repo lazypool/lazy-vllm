@@ -2,7 +2,7 @@
 //! SSE-streamed. Handler threads forward jobs to one engine thread over a channel.
 use crate::chat::{self, ChatTemplate};
 use crate::engine::{Engine, QueueFull};
-use crate::sampler::SamplingParams;
+use crate::sampler::{SamplingParams, TokenLogprob};
 use crate::scheduler::{FinishReason, Finished, StepEvent};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use tokenizers::Tokenizer;
 
 pub enum Ev {
     Started(u64),
-    Token(u32),
+    Token(u32, Option<TokenLogprob>),
     Done(Result<Finished, (u16, String)>),
 }
 
@@ -49,6 +49,36 @@ fn params_from(v: &Value) -> SamplingParams {
             Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
             _ => d.stop_strings,
         },
+        logprobs: None,
+    }
+}
+
+fn logprobs_from(v: &Value, chat: bool) -> Result<Option<usize>, (u16, String)> {
+    if chat {
+        let enabled = match &v["logprobs"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err((400, "logprobs must be a boolean for chat completions".into())),
+        };
+        let top = match &v["top_logprobs"] {
+            Value::Null => 0,
+            Value::Number(n) => n.as_u64().filter(|&n| n <= 20).ok_or((400, "top_logprobs must be an integer between 0 and 20".to_string()))? as usize,
+            _ => return Err((400, "top_logprobs must be an integer between 0 and 20".into())),
+        };
+        if top > 0 && !enabled {
+            return Err((400, "logprobs must be true when top_logprobs is set".into()));
+        }
+        Ok(enabled.then_some(top))
+    } else {
+        match &v["logprobs"] {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(b.then_some(0)),
+            Value::Number(n) => {
+                let n = n.as_u64().filter(|&n| n <= 20).ok_or((400, "logprobs must be an integer between 0 and 20".to_string()))? as usize;
+                Ok(Some(n))
+            }
+            _ => Err((400, "logprobs must be a boolean or an integer between 0 and 20".into())),
+        }
     }
 }
 
@@ -101,9 +131,9 @@ fn engine_loop(mut engine: Engine, rx: Receiver<Msg>) {
             Ok(events) => {
                 for ev in events {
                     match ev {
-                        StepEvent::Token { id, token } => {
+                        StepEvent::Token { id, token, logprob } => {
                             if let Some((w, _)) = waiters.get(&id)
-                                && w.send(Ev::Token(token)).is_err()
+                                && w.send(Ev::Token(token, logprob)).is_err()
                             {
                                 waiters.remove(&id);
                                 engine.cancel(id);
@@ -178,10 +208,12 @@ fn prepare(body: &str, models: &HashMap<String, Model>, chat: bool) -> Result<Pr
         }
     };
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut params = params_from(&v);
+    params.logprobs = logprobs_from(&v, chat)?;
     Ok(Prepared {
         model,
         prompt,
-        params: params_from(&v),
+        params,
         stream: v["stream"].as_bool().unwrap_or(false),
         usage: v["stream_options"]["include_usage"].as_bool().unwrap_or(false),
         chat,
@@ -234,7 +266,7 @@ fn submit(p: &Prepared, tx: &Sender<Msg>) -> Result<(Receiver<Ev>, AbortOnDrop),
 fn wait(rrx: &Receiver<Ev>) -> Result<Finished, (u16, String)> {
     loop {
         match rrx.recv() {
-            Ok(Ev::Started(_) | Ev::Token(_)) => {}
+            Ok(Ev::Started(_) | Ev::Token(..)) => {}
             Ok(Ev::Done(r)) => {
                 let f = r?;
                 return match f.error {
@@ -290,13 +322,64 @@ fn error(code: u16, message: &str) -> Value {
     json!({"error": {"message": message, "type": kind, "param": null, "code": code}})
 }
 
+fn token_string(tok: &Tokenizer, id: u32) -> String {
+    tok.decode(&[id], true).unwrap_or_default()
+}
+
+fn top_map(tok: &Tokenizer, lp: &TokenLogprob) -> Value {
+    let mut m = serde_json::Map::new();
+    for &(t, l) in &lp.top {
+        m.entry(token_string(tok, t)).or_insert(json!(l));
+    }
+    Value::Object(m)
+}
+
+fn completion_token_logprob(tok: &Tokenizer, lp: &TokenLogprob, text: &str, offset: usize) -> Value {
+    json!({"tokens": [text], "token_logprobs": [lp.logprob], "top_logprobs": [top_map(tok, lp)], "text_offset": [offset]})
+}
+
+fn chat_token_logprob(tok: &Tokenizer, lp: &TokenLogprob, text: &str) -> Value {
+    let top: Vec<Value> = lp.top.iter().map(|&(t, l)| {
+        let s = token_string(tok, t);
+        json!({"token": s, "logprob": l, "bytes": s.as_bytes()})
+    }).collect();
+    json!({"content": [{"token": text, "logprob": lp.logprob, "bytes": text.as_bytes(), "top_logprobs": top}]})
+}
+
+fn token_texts(tok: &Tokenizer, ids: &[u32]) -> Vec<String> {
+    let mut d = Detok::new();
+    ids.iter().map(|&id| d.push(tok, id)).collect()
+}
+
 fn complete(p: &Prepared, tx: &Sender<Msg>, tok: &Tokenizer) -> Result<Value, (u16, String)> {
     let (rrx, _abort) = submit(p, tx)?;
     let f = wait(&rrx)?;
     let mut text = tok.decode(&f.output, true).unwrap_or_default();
     text.truncate(stop_cut(&f, &text));
     let (reason, stop_reason) = finish(&f);
-    let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": reason, "stop_reason": stop_reason, "token_ids": f.output});
+    let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": reason, "stop_reason": stop_reason, "token_ids": f.output.clone()});
+    if let Some(_n) = p.params.logprobs {
+        let texts = token_texts(tok, &f.output);
+        if p.chat {
+            let content: Vec<Value> = f.logprobs.iter().zip(&texts).map(|(lp, t)| {
+                chat_token_logprob(tok, lp, t)["content"][0].clone()
+            }).collect();
+            choice["logprobs"] = json!({"content": content});
+        } else {
+            let mut offset = 0usize;
+            let offsets: Vec<usize> = texts.iter().map(|t| {
+                let at = offset;
+                offset += t.len();
+                at
+            }).collect();
+            choice["logprobs"] = json!({
+                "tokens": texts,
+                "token_logprobs": f.logprobs.iter().map(|x| x.logprob).collect::<Vec<_>>(),
+                "top_logprobs": f.logprobs.iter().map(|x| top_map(tok, x)).collect::<Vec<_>>(),
+                "text_offset": offsets,
+            });
+        }
+    }
     if p.chat {
         choice["message"] = json!({"role": "assistant", "content": text});
     } else {
@@ -335,8 +418,8 @@ impl Default for Detok {
     }
 }
 
-fn chunk(p: &Prepared, id: u64, delta: &str, token: Option<u32>, finish: Option<&str>, first: bool) -> Value {
-    let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": finish, "token_ids": token.map_or(vec![], |t| vec![t])});
+fn chunk(p: &Prepared, id: u64, delta: &str, token: Option<u32>, logprobs: Option<Value>, finish: Option<&str>, first: bool) -> Value {
+    let mut choice = json!({"index": 0, "logprobs": logprobs.unwrap_or(Value::Null), "finish_reason": finish, "token_ids": token.map_or(vec![], |t| vec![t])});
     if !p.chat {
         choice["text"] = json!(delta);
     } else if first {
@@ -365,28 +448,42 @@ fn stream(req: tiny_http::Request, p: &Prepared, tx: &Sender<Msg>, tok: &Tokeniz
     let mut detok = Detok::new();
     let hold = p.params.stop_strings.iter().map(String::len).max().unwrap_or(0);
     let (mut full, mut sent, mut id, mut first) = (String::new(), 0, 0, true);
+    let mut offset = 0usize;
     while ok {
         let frame = match rrx.recv() {
             Ok(Ev::Started(x)) => {
                 id = x;
                 continue;
             }
-            Ok(Ev::Token(t)) => {
-                full += &detok.push(tok, t);
+            Ok(Ev::Token(t, lp)) => {
+                let tok_text = detok.push(tok, t);
+                full += &tok_text;
                 let mut upto = full.len().saturating_sub(hold).max(sent);
                 while !full.is_char_boundary(upto) {
                     upto -= 1;
                 }
                 let delta = full[sent..upto].to_string();
                 sent = upto;
-                let c = chunk(p, id, &delta, Some(t), None, first);
+                let lpv = match lp {
+                    Some(lp) if p.params.logprobs.is_some() => {
+                        if p.chat {
+                            Some(chat_token_logprob(tok, &lp, &tok_text))
+                        } else {
+                            let at = offset;
+                            offset += tok_text.len();
+                            Some(completion_token_logprob(tok, &lp, &tok_text, at))
+                        }
+                    }
+                    _ => None,
+                };
+                let c = chunk(p, id, &delta, Some(t), lpv, None, first);
                 first = false;
                 c
             }
             Ok(Ev::Done(Ok(f))) if f.error.is_none() => {
                 let cut = stop_cut(&f, &full).max(sent);
                 let (reason, stop_reason) = finish(&f);
-                let mut c = chunk(p, f.id, &full[sent..cut], None, Some(reason), first);
+                let mut c = chunk(p, f.id, &full[sent..cut], None, None, Some(reason), first);
                 c["choices"][0]["stop_reason"] = stop_reason;
                 let mut frames = vec![c];
                 if p.usage {

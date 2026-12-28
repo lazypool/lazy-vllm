@@ -2,7 +2,7 @@
 //! lookup, chunked prefill under a token budget, newest-first preemption
 //! (recompute), and block commit/free after each step.
 use crate::kv::BlockPool;
-use crate::sampler::{SamplingParams, new_rng, sample};
+use crate::sampler::{SamplingParams, TokenLogprob, new_rng, sample, token_logprobs};
 use rand_chacha::ChaCha8Rng;
 use crate::metrics::Histogram;
 use std::collections::VecDeque;
@@ -24,6 +24,7 @@ pub struct Request {
     pub cached_tokens: usize,
     pub cancelled: bool,
     stop_scan: usize,
+    pub logprobs: Vec<TokenLogprob>,
     pub arrival: Instant,
     pub scheduled: Option<Instant>,
     pub first_token: Option<Instant>,
@@ -32,7 +33,7 @@ pub struct Request {
 impl Request {
     pub fn new(id: u64, prompt: Vec<u32>, params: SamplingParams) -> Self {
         let rng = new_rng(params.seed);
-        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, cancelled: false, stop_scan: 0, arrival: Instant::now(), scheduled: None, first_token: None }
+        Self { id, prompt_len: prompt.len(), tokens: prompt, params, rng, num_computed: 0, blocks: vec![], hashes: vec![], preemptions: 0, cached_tokens: 0, cancelled: false, stop_scan: 0, logprobs: vec![], arrival: Instant::now(), scheduled: None, first_token: None }
     }
     pub fn output(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
@@ -82,18 +83,19 @@ pub struct Finished {
     pub cached_tokens: usize,
     pub preemptions: u32,
     pub finish_reason: Option<FinishReason>,
+    pub logprobs: Vec<TokenLogprob>,
     pub times: Times,
 }
 
 impl Finished {
     fn of(r: &Request, error: Option<String>, finish_reason: Option<FinishReason>) -> Self {
-        Finished { id: r.id, output: r.output().to_vec(), error, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, finish_reason, times: Times::of(r, Instant::now()) }
+        Finished { id: r.id, output: r.output().to_vec(), error, prompt_len: r.prompt_len, cached_tokens: r.cached_tokens, preemptions: r.preemptions, finish_reason, logprobs: r.logprobs.clone(), times: Times::of(r, Instant::now()) }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum StepEvent {
-    Token { id: u64, token: u32 },
+    Token { id: u64, token: u32, logprob: Option<TokenLogprob> },
     Finished(Finished),
 }
 
@@ -320,13 +322,21 @@ impl Scheduler {
                 r.hashes.push(h);
             }
             if r.num_computed == r.tokens.len() {
-                let tok = match out {
-                    StepOut::Logits(rows) => sample(&rows[k], &r.params, &mut r.rng, &r.tokens[..r.prompt_len], &r.tokens[r.prompt_len..]),
-                    StepOut::Tokens(t) => t[k],
+                let (tok, lp) = match out {
+                    StepOut::Logits(rows) => {
+                        let row = &rows[k];
+                        let tok = sample(row, &r.params, &mut r.rng, &r.tokens[..r.prompt_len], &r.tokens[r.prompt_len..]);
+                        let lp = r.params.logprobs.map(|n| token_logprobs(row, &r.params, &r.tokens[..r.prompt_len], &r.tokens[r.prompt_len..], tok, n));
+                        (tok, lp)
+                    }
+                    StepOut::Tokens(t) => (t[k], None),
                 };
                 k += 1;
+                if let Some(lp) = lp.clone() {
+                    r.logprobs.push(lp);
+                }
                 r.tokens.push(tok);
-                events.push(StepEvent::Token { id: r.id, token: tok });
+                events.push(StepEvent::Token { id: r.id, token: tok, logprob: lp });
                 self.stats.generated_tokens += 1;
                 if r.first_token.is_none() {
                     let now = Instant::now();

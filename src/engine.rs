@@ -287,7 +287,8 @@ impl Engine {
             return Ok(done);
         }
         let spec = l.model.spec().clone();
-        let greedy = self.cfg.gpu_argmax && e.sched.all_greedy(&plan);
+        let need_logprobs = plan.iter().any(|&(i, _)| e.sched.running[i].params.logprobs.is_some());
+        let greedy = self.cfg.gpu_argmax && !need_logprobs && e.sched.all_greedy(&plan);
         let graph_ok = self.cfg.cuda_graph
             && self.cfg.device.is_cuda()
             && plan.len() <= self.cfg.max_seqs.min(64)
