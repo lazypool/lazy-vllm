@@ -33,6 +33,9 @@ with it). Its queued requests wait and reload it later.
 | POST | `/v1/completions` | `prompt` (text or a list of token ids) or `prompt_ids` |
 | POST | `/v1/chat/completions` | `messages` with roles `system`, `user`, `assistant` |
 | GET | `/v1/models` | `id` and `max_model_len` per model |
+| GET | `/v1/models/{id}` | one model object; 404 when unknown |
+| POST | `/tokenize` | `prompt` (or `messages`) to `tokens`, `count`, `max_model_len`; `add_special_tokens` defaults to true |
+| POST | `/detokenize` | `tokens` to `prompt` text; `skip_special_tokens` defaults to true |
 | GET | `/health` | queue depth, running count, loaded bytes, device probe (`gpu_ok`); 503 when the probe fails |
 | GET | `/metrics` | Prometheus text: per-model gauges, `*_total` counters, latency histograms |
 | GET | `/stats` | the same data as JSON, with a summed `total` |

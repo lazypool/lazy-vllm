@@ -175,6 +175,7 @@ pub fn query<T: Send + 'static>(tx: &Sender<Msg>, f: impl FnOnce(&Engine) -> T +
 struct Model {
     tok: Tokenizer,
     chat: ChatTemplate,
+    max_len: Option<usize>,
 }
 
 struct Prepared {
@@ -533,27 +534,26 @@ pub struct Server {
     tx: Sender<Msg>,
     models: Arc<HashMap<String, Model>>,
     model_list: Arc<Value>,
+    model_map: Arc<HashMap<String, Value>>,
 }
 
 pub fn bind(engine: Engine, addr: &str) -> Result<Server> {
     let mut models = HashMap::new();
+    let mut model_list = Vec::new();
+    let mut model_map = HashMap::new();
     for e in &engine.entries {
         let tok = Tokenizer::from_file(e.path.join("tokenizer.json")).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
-        models.insert(e.name.clone(), Model { tok, chat: ChatTemplate::load(&e.path) });
+        let max_len = crate::models::peek_spec(&e.path, &e.overrides).map(|s| s.max_pos).ok();
+        models.insert(e.name.clone(), Model { tok, chat: ChatTemplate::load(&e.path), max_len });
+        let obj = json!({"id": e.name, "object": "model", "owned_by": "lazy-vllm", "max_model_len": max_len});
+        model_list.push(obj.clone());
+        model_map.insert(e.name.clone(), obj);
     }
-    let model_list: Vec<Value> = engine
-        .entries
-        .iter()
-        .map(|e| {
-            let max_len = crate::models::peek_spec(&e.path, &e.overrides).map(|s| s.max_pos).ok();
-            json!({"id": e.name, "object": "model", "owned_by": "lazy-vllm", "max_model_len": max_len})
-        })
-        .collect();
     let model_list = Arc::new(json!({"object": "list", "data": model_list}));
     let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?;
     let (tx, rx) = channel::<Msg>();
     std::thread::spawn(move || engine_loop(engine, rx));
-    Ok(Server { http, tx, models: Arc::new(models), model_list })
+    Ok(Server { http, tx, models: Arc::new(models), model_list, model_map: Arc::new(model_map) })
 }
 
 fn metrics(req: tiny_http::Request, tx: &Sender<Msg>, prom: bool) {
@@ -566,6 +566,59 @@ fn metrics(req: tiny_http::Request, tx: &Sender<Msg>, prom: bool) {
     let resp = tiny_http::Response::from_string(crate::metrics::prometheus(&snap))
         .with_header("Content-Type: text/plain; version=0.0.4; charset=utf-8".parse::<tiny_http::Header>().unwrap());
     let _ = req.respond(resp);
+}
+
+fn tokenize(body: &str, models: &HashMap<String, Model>) -> (u16, Value) {
+    let v: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return (400, error(400, &e.to_string())),
+    };
+    let Some(model) = v["model"].as_str() else { return (400, error(400, "missing model")) };
+    let Some(m) = models.get(model) else { return (404, error(404, &format!("unknown model {model}"))) };
+    let (text, add_special) = if !v["messages"].is_null() {
+        let msgs = match chat::messages(&v["messages"]) {
+            Ok(m) => m,
+            Err(e) => return (400, error(400, &e.to_string())),
+        };
+        match m.chat.render(&msgs) {
+            Ok(t) => (t, false),
+            Err(e) => return (400, error(400, &e.to_string())),
+        }
+    } else {
+        match v["prompt"].as_str() {
+            Some(s) => (s.to_string(), v["add_special_tokens"].as_bool().unwrap_or(true)),
+            None => return (400, error(400, "missing prompt")),
+        }
+    };
+    match m.tok.encode(text, add_special) {
+        Ok(enc) => {
+            let ids = enc.get_ids();
+            (200, json!({"model": model, "tokens": ids, "count": ids.len(), "max_model_len": m.max_len}))
+        }
+        Err(e) => (400, error(400, &e.to_string())),
+    }
+}
+
+fn detokenize(body: &str, models: &HashMap<String, Model>) -> (u16, Value) {
+    let v: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return (400, error(400, &e.to_string())),
+    };
+    let Some(model) = v["model"].as_str() else { return (400, error(400, "missing model")) };
+    let Some(m) = models.get(model) else { return (404, error(404, &format!("unknown model {model}"))) };
+    let Some(arr) = v["tokens"].as_array() else { return (400, error(400, "missing tokens")) };
+    let mut ids = Vec::with_capacity(arr.len());
+    for x in arr {
+        match x.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => ids.push(n),
+            None => return (400, error(400, "tokens must be non-negative 32-bit integers")),
+        }
+    }
+    let skip = v["skip_special_tokens"].as_bool().unwrap_or(true);
+    match m.tok.decode(&ids, skip) {
+        Ok(text) => (200, json!({"model": model, "prompt": text})),
+        Err(e) => (400, error(400, &e.to_string())),
+    }
 }
 
 fn reply(req: tiny_http::Request, code: u16, out: Value) {
@@ -582,17 +635,27 @@ impl Server {
 
     pub fn run(self) {
         for mut req in self.http.incoming_requests() {
-            let (tx, models, model_list) = (self.tx.clone(), self.models.clone(), self.model_list.clone());
+            let (tx, models, model_list, model_map) = (self.tx.clone(), self.models.clone(), self.model_list.clone(), self.model_map.clone());
             std::thread::spawn(move || {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
-                let (code, out) = match (req.method(), req.url()) {
+                let path = req.url().split('?').next().unwrap_or("").to_string();
+                let (code, out) = match (req.method(), path.as_str()) {
                     (tiny_http::Method::Post, "/v1/completions") => return completions(req, &body, &tx, &models, false),
                     (tiny_http::Method::Post, "/v1/chat/completions") => return completions(req, &body, &tx, &models, true),
+                    (tiny_http::Method::Post, "/tokenize") => tokenize(&body, &models),
+                    (tiny_http::Method::Post, "/detokenize") => detokenize(&body, &models),
                     (tiny_http::Method::Get, "/v1/models") => (200, (*model_list).clone()),
                     (tiny_http::Method::Get, "/health") => health(&tx),
                     (tiny_http::Method::Get, "/metrics") => return metrics(req, &tx, true),
                     (tiny_http::Method::Get, "/stats") => return metrics(req, &tx, false),
+                    (tiny_http::Method::Get, p) if p.starts_with("/v1/models/") => {
+                        let id = &p["/v1/models/".len()..];
+                        match model_map.get(id) {
+                            Some(m) => (200, m.clone()),
+                            None => (404, error(404, &format!("unknown model {id}"))),
+                        }
+                    }
                     _ => (404, error(404, "not found")),
                 };
                 reply(req, code, out);
